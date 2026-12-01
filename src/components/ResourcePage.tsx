@@ -13,6 +13,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from 
 import { Plus, Trash2, Pencil } from "lucide-react";
 import { listCustomers, listInvoices, listAccounts, addCustomer } from "@/lib/accounting.functions";
 import { listRecords, saveRecord, deleteRecord, money, type RecordType } from "@/lib/modules.functions";
+import { LineItemsEditor } from "@/components/LineItemsEditor";
 
 export type Field = {
   key: string;
@@ -400,26 +401,11 @@ export function ResourcePage({ title, subtitle, type, noun, columns, fields, lin
               </div>
 
               {lines && (
-                <div className="space-y-2">
-                  <Label>Line items</Label>
-                  {items.map((l, i) => (
-                    <div key={i} className="grid grid-cols-12 gap-2">
-                      <Input className="col-span-5" placeholder="Description" value={l.description} onChange={(e) => setItems((p) => p.map((x, j) => (j === i ? { ...x, description: e.target.value } : x)))} />
-                      <Input className="col-span-2" type="number" placeholder="Qty" value={l.quantity} onChange={(e) => setItems((p) => p.map((x, j) => (j === i ? { ...x, quantity: e.target.value } : x)))} />
-                      <Input className="col-span-2" type="number" placeholder="Price" value={l.unit_price} onChange={(e) => setItems((p) => p.map((x, j) => (j === i ? { ...x, unit_price: e.target.value } : x)))} />
-                      <Input className="col-span-2" type="number" placeholder="Tax %" value={l.tax_rate} onChange={(e) => setItems((p) => p.map((x, j) => (j === i ? { ...x, tax_rate: e.target.value } : x)))} />
-                      <Button type="button" variant="ghost" size="icon" className="col-span-1 text-red-500" onClick={() => setItems((p) => (p.length > 1 ? p.filter((_, j) => j !== i) : p))}>
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  ))}
-                  <div className="flex items-center justify-between">
-                    <Button type="button" variant="outline" size="sm" onClick={() => setItems((p) => [...p, blankLine()])}>
-                      + Add line
-                    </Button>
-                    <span className="text-sm font-semibold">Total (incl. tax): {money(total)}</span>
-                  </div>
-                </div>
+                <LineItemsEditor
+                  items={items}
+                  setItems={setItems}
+                  priceMode={type === "purchase_order" || type === "stock_purchase" ? "cost" : "sale"}
+                />
               )}
 
               {saveMut.isError && <p className="text-sm text-red-600">{(saveMut.error as Error).message}</p>}
