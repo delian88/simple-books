@@ -64,11 +64,20 @@ switch ($action) {
         );
         $stmt->execute([$companyId]);
         $invoices = $stmt->fetchAll();
-        // Attach lines
-        foreach ($invoices as &$inv) {
-            $ls = $pdo->prepare("SELECT * FROM sales_invoice_lines WHERE invoice_id = ?");
-            $ls->execute([$inv['id']]);
-            $inv['lines'] = $ls->fetchAll();
+        // Batch-fetch all lines in 1 query instead of N+1 queries
+        if ($invoices) {
+            $ids = array_column($invoices, 'id');
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            $ls = $pdo->prepare("SELECT * FROM sales_invoice_lines WHERE invoice_id IN ($placeholders)");
+            $ls->execute($ids);
+            $linesByInv = [];
+            foreach ($ls->fetchAll() as $line) {
+                $linesByInv[$line['invoice_id']][] = $line;
+            }
+            foreach ($invoices as &$inv) {
+                $inv['lines'] = $linesByInv[$inv['id']] ?? [];
+            }
+            unset($inv);
         }
         jsonResponse($invoices);
         break;

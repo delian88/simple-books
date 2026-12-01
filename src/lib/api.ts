@@ -19,7 +19,8 @@ export async function apiFetch(url: string, options: RequestInit = {}): Promise<
   const endpoint = baseUrl ? `${baseUrl}${normalizedUrl}` : normalizedUrl;
 
   const headers = new Headers(options.headers ?? {});
-  if (!headers.has("Content-Type")) {
+  // Only set Content-Type when sending a body so GET requests don't trigger unnecessary CORS preflights
+  if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   if (token && !headers.has("Authorization")) {

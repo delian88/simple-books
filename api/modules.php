@@ -718,27 +718,50 @@ switch ($action) {
         $payStmt->execute([$companyId]);
         $payments = $payStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        // 3. Purchase Orders & Stock Purchases
-        $pos = pbList($pdo, $companyId, 'purchase_order');
-        $bills = pbList($pdo, $companyId, 'stock_purchase');
-        $vendorPayments = pbList($pdo, $companyId, 'vendor_payment');
+        // 3-5 & 10. Batch-fetch all pb_records types in ONE single query instead of 9 separate queries
+        $pbByType = [
+            'purchase_order' => [],
+            'stock_purchase' => [],
+            'vendor_payment' => [],
+            'product'        => [],
+            'warehouse'      => [],
+            'stock_move'     => [],
+            'payroll_run'    => [],
+            'employee'       => [],
+            'receipt'        => [],
+            'bank_account'   => [],
+        ];
+        try {
+            $pbAll = $pdo->prepare("SELECT id, type, data, created_by, created_at FROM pb_records
+                                    WHERE company_id = ? AND type IN ('purchase_order','stock_purchase','vendor_payment','product','warehouse','stock_move','payroll_run','employee','receipt','bank_account')
+                                    ORDER BY created_at DESC LIMIT 3000");
+            $pbAll->execute([$companyId]);
+            foreach ($pbAll->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $t = $r['type'];
+                if (isset($pbByType[$t])) {
+                    $pbByType[$t][] = pbRow($r);
+                }
+            }
+        } catch (Exception $e) {}
 
-        // 4. Products & Inventory Moves
-        $products = pbList($pdo, $companyId, 'product');
-        $warehouses = pbList($pdo, $companyId, 'warehouse');
-        $stockMoves = pbList($pdo, $companyId, 'stock_move');
-
-        // 5. Payroll runs
-        $payrollRuns = pbList($pdo, $companyId, 'payroll_run');
-        $employees = pbList($pdo, $companyId, 'employee');
+        $pos            = $pbByType['purchase_order'];
+        $bills          = $pbByType['stock_purchase'];
+        $vendorPayments = $pbByType['vendor_payment'];
+        $products       = $pbByType['product'];
+        $warehouses     = $pbByType['warehouse'];
+        $stockMoves     = $pbByType['stock_move'];
+        $payrollRuns    = $pbByType['payroll_run'];
+        $employees      = $pbByType['employee'];
+        $receipts       = $pbByType['receipt'];
+        $bankAccounts   = $pbByType['bank_account'];
 
         // 6. Expenses
-        $expStmt = $pdo->prepare("SELECT * FROM expenses WHERE company_id = ? ORDER BY date DESC");
+        $expStmt = $pdo->prepare("SELECT * FROM expenses WHERE company_id = ? ORDER BY date DESC LIMIT 500");
         $expStmt->execute([$companyId]);
         $expenses = $expStmt->fetchAll(PDO::FETCH_ASSOC);
 
         // 7. General Transactions (Cash & Bank)
-        $txStmt = $pdo->prepare("SELECT * FROM transactions WHERE company_id = ? ORDER BY occurred_on DESC");
+        $txStmt = $pdo->prepare("SELECT * FROM transactions WHERE company_id = ? ORDER BY occurred_on DESC LIMIT 500");
         $txStmt->execute([$companyId]);
         $transactions = $txStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -773,10 +796,6 @@ switch ($action) {
                 unset($je);
             }
         } catch (Exception $e) {}
-
-        // 10. Receipts & Bank Accounts from pb_records
-        $receipts     = pbList($pdo, $companyId, 'receipt');
-        $bankAccounts = pbList($pdo, $companyId, 'bank_account');
 
         // 11. Company info for print headers
         $company = ['name' => 'KoboBooks'];

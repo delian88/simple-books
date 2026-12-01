@@ -48,9 +48,10 @@ switch ($action) {
             
             UNION ALL
             
-            SELECT id, 'inflow' as direction, 'sales' as category, total_amount as amount, issue_date as occurred_on, (SELECT name FROM customers WHERE customers.id = sales_invoices.customer_id) as counterparty, notes as note, 'invoice' as source 
-            FROM sales_invoices 
-            WHERE company_id = ?
+            SELECT i.id, 'inflow' as direction, 'sales' as category, i.total_amount as amount, i.issue_date as occurred_on, c.name as counterparty, i.notes as note, 'invoice' as source 
+            FROM sales_invoices i
+            LEFT JOIN customers c ON c.id = i.customer_id
+            WHERE i.company_id = ?
             
             UNION ALL
             

@@ -33,18 +33,20 @@ function verifyJWT(string $token): ?array {
     return $payload;
 }
 function getAuthPayload(): ?array {
-    $headers = function_exists('apache_request_headers') ? apache_request_headers() : [];
-    foreach ($_SERVER as $k => $v) {
-        if (strpos($k, 'HTTP_') === 0) {
-            $key = str_replace('_', '-', ucwords(strtolower(substr($k, 5)), '_'));
-            if (!isset($headers[$key])) $headers[$key] = $v;
-        }
+    if (array_key_exists('_AUTH_PAYLOAD', $GLOBALS)) {
+        return $GLOBALS['_AUTH_PAYLOAD'];
     }
-    $auth = $headers['Authorization'] ?? $headers['authorization'] ?? '';
+    $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+    if (!$auth && function_exists('apache_request_headers')) {
+        $headers = apache_request_headers();
+        $auth = $headers['Authorization'] ?? $headers['authorization'] ?? '';
+    }
+    $payload = null;
     if (strpos($auth, 'Bearer ') === 0) {
-        return verifyJWT(substr($auth, 7));
+        $payload = verifyJWT(substr($auth, 7));
     }
-    return null;
+    $GLOBALS['_AUTH_PAYLOAD'] = $payload;
+    return $payload;
 }
 
 // Returns userId string or sends 401
@@ -54,22 +56,34 @@ function requireAuth(): string {
         jsonResponse(['error' => 'Unauthorized'], 401);
     }
     // Auditors get view-only access: block every write request
-    global $pdo;
-    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET' && isset($pdo)) {
-        try {
-            $r = $pdo->prepare("SELECT role FROM company_users WHERE user_id = ? LIMIT 1");
-            $r->execute([$payload['sub']]);
-            $row = $r->fetch();
-            if ($row && $row['role'] === 'AUDITOR') {
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
+        if (!empty($payload['role'])) {
+            if ($payload['role'] === 'AUDITOR') {
                 jsonResponse(['error' => 'Auditors have view-only access'], 403);
             }
-        } catch (Exception $e) { /* never block on a lookup failure */ }
+        } else {
+            global $pdo;
+            if (isset($pdo)) {
+                try {
+                    $r = $pdo->prepare("SELECT role FROM company_users WHERE user_id = ? LIMIT 1");
+                    $r->execute([$payload['sub']]);
+                    $row = $r->fetch();
+                    if ($row && $row['role'] === 'AUDITOR') {
+                        jsonResponse(['error' => 'Auditors have view-only access'], 403);
+                    }
+                } catch (Exception $e) { /* never block on a lookup failure */ }
+            }
+        }
     }
     return $payload['sub'];
 }
 
-// Returns company_id string or sends 403
+// Returns company_id string or sends 403 (uses JWT claim directly to avoid an extra DB query on every call)
 function getActiveCompanyId($pdo, string $userId): string {
+    $payload = getAuthPayload();
+    if ($payload && ($payload['sub'] ?? '') === $userId && !empty($payload['company'])) {
+        return (string)$payload['company'];
+    }
     $stmt = $pdo->prepare("SELECT company_id FROM company_users WHERE user_id = ? LIMIT 1");
     $stmt->execute([$userId]);
     $row = $stmt->fetch();
@@ -112,7 +126,7 @@ switch ($action) {
         $pdo->prepare("INSERT INTO company_users (id, user_id, company_id, role, status, created_at, updated_at) VALUES (?, ?, ?, 'OWNER', 'ACTIVE', ?, ?)")
             ->execute([bin2hex(random_bytes(9)), $userId, $companyId, $now, $now]);
 
-        $token = createJWT(['sub' => $userId, 'email' => $email, 'company' => $companyId]);
+        $token = createJWT(['sub' => $userId, 'email' => $email, 'company' => $companyId, 'role' => 'OWNER']);
         jsonResponse(['ok' => true, 'token' => $token, 'user' => ['id' => $userId, 'email' => $email]]);
         break;
 
@@ -132,11 +146,11 @@ switch ($action) {
             jsonResponse(['error' => 'Invalid email or password'], 401);
         }
 
-        $cuStmt = $pdo->prepare("SELECT company_id FROM company_users WHERE user_id = ? LIMIT 1");
+        $cuStmt = $pdo->prepare("SELECT company_id, role FROM company_users WHERE user_id = ? LIMIT 1");
         $cuStmt->execute([$user['id']]);
         $cu = $cuStmt->fetch();
 
-        $token = createJWT(['sub' => $user['id'], 'email' => $email, 'company' => $cu['company_id'] ?? null]);
+        $token = createJWT(['sub' => $user['id'], 'email' => $email, 'company' => $cu['company_id'] ?? null, 'role' => $cu['role'] ?? 'OWNER']);
         jsonResponse(['ok' => true, 'token' => $token, 'user' => ['id' => $user['id'], 'email' => $email]]);
         break;
 
