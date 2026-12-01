@@ -742,9 +742,59 @@ switch ($action) {
         $txStmt->execute([$companyId]);
         $transactions = $txStmt->fetchAll(PDO::FETCH_ASSOC);
 
+        // 8. Chart of Accounts & Opening Balances
+        $accounts = [];
+        try {
+            $accStmt = $pdo->prepare("SELECT id, name, type, sub_type, code, opening_balance, created_at FROM accounts WHERE company_id = ? AND (is_archived = 0 OR is_archived IS NULL) ORDER BY type, name");
+            $accStmt->execute([$companyId]);
+            $accounts = $accStmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Exception $e) {}
+
+        // 9. Journal Entries with Lines
+        $journalEntries = [];
+        try {
+            $jeStmt = $pdo->prepare("SELECT id, date, description, reference, status, created_at FROM journal_entries WHERE company_id = ? ORDER BY date DESC LIMIT 500");
+            $jeStmt->execute([$companyId]);
+            $journalEntries = $jeStmt->fetchAll(PDO::FETCH_ASSOC);
+            if ($journalEntries) {
+                $jlStmt = $pdo->prepare("SELECT l.journal_entry_id, l.account_id, l.debit, l.credit, a.name as account_name, a.type as account_type
+                                         FROM journal_lines l
+                                         LEFT JOIN accounts a ON l.account_id = a.id
+                                         WHERE l.journal_entry_id IN (" . implode(',', array_fill(0, count($journalEntries), '?')) . ")");
+                $jlStmt->execute(array_column($journalEntries, 'id'));
+                $linesByJe = [];
+                foreach ($jlStmt->fetchAll(PDO::FETCH_ASSOC) as $ln) {
+                    $linesByJe[$ln['journal_entry_id']][] = $ln;
+                }
+                foreach ($journalEntries as &$je) {
+                    $je['lines'] = $linesByJe[$je['id']] ?? [];
+                    $je['total_amount'] = array_reduce($je['lines'], function($s, $l) { return $s + (float)$l['debit']; }, 0.0);
+                }
+                unset($je);
+            }
+        } catch (Exception $e) {}
+
+        // 10. Receipts & Bank Accounts from pb_records
+        $receipts     = pbList($pdo, $companyId, 'receipt');
+        $bankAccounts = pbList($pdo, $companyId, 'bank_account');
+
+        // 11. Company info for print headers
+        $company = ['name' => 'KoboBooks'];
+        try {
+            $cStmt = $pdo->prepare("SELECT name, email, phone, address FROM companies WHERE id = ? LIMIT 1");
+            $cStmt->execute([$companyId]);
+            $cRow = $cStmt->fetch(PDO::FETCH_ASSOC);
+            if ($cRow) $company = $cRow;
+        } catch (Exception $e) {}
+
         jsonResponse([
+            'company'        => $company,
+            'accounts'       => $accounts,
+            'bankAccounts'   => $bankAccounts,
+            'journalEntries' => $journalEntries,
             'invoices'       => $invoices,
             'payments'       => $payments,
+            'receipts'       => $receipts,
             'purchaseOrders' => $pos,
             'bills'          => $bills,
             'vendorPayments' => $vendorPayments,

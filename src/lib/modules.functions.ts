@@ -77,8 +77,13 @@ export const runPayroll = (data: { month?: string; payment_date?: string; notes?
 
 export const getReportsData = () =>
   apiGet<{
+    company?: { name?: string; email?: string; phone?: string; address?: string };
+    accounts?: any[];
+    bankAccounts?: any[];
+    journalEntries?: any[];
     invoices: any[];
     payments: any[];
+    receipts?: any[];
     purchaseOrders: any[];
     bills: any[];
     vendorPayments: any[];

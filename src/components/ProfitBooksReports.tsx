@@ -1,29 +1,31 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useRef, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getReportsData, money } from "@/lib/modules.functions";
+import { printEntryVoucher, printReportContainer, type PrintableEntry } from "@/lib/printReport";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { 
-  Building2, 
-  FileText, 
-  Scale, 
-  ScrollText, 
-  Search, 
-  Printer, 
-  ArrowUpRight, 
-  Boxes, 
-  Users, 
-  Landmark, 
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Building2,
+  FileText,
+  Scale,
+  ScrollText,
+  Search,
+  Printer,
+  ArrowUpRight,
+  Boxes,
+  Users,
+  Landmark,
   CreditCard,
   PieChart,
   BarChart3,
-  DollarSign
+  DollarSign,
+  Receipt,
 } from "lucide-react";
 import Link from "next/link";
 
@@ -31,13 +33,20 @@ export type ReportDef = {
   id: string;
   title: string;
   description: string;
-  category: "financial" | "sales" | "expenses" | "transactions" | "inventory" | "payroll";
+  category: "entries" | "financial" | "sales" | "expenses" | "transactions" | "inventory" | "payroll";
   icon: any;
   directHref?: string;
 };
 
 export const ALL_REPORTS: ReportDef[] = [
   // ── Financial Reports ────────────────────────────────────────────────
+  {
+    id: "opening-balances",
+    title: "Opening Balances Report",
+    description: "All opening account and bank balances carried onto your Balance Sheet with per-entry print.",
+    category: "financial",
+    icon: Landmark,
+  },
   {
     id: "balance-sheet-h",
     title: "Balance Sheet (Horizontal)",
@@ -99,7 +108,7 @@ export const ALL_REPORTS: ReportDef[] = [
   {
     id: "sales-register",
     title: "Sales Register",
-    description: "Detailed chronological record of all sales invoices issued.",
+    description: "Detailed chronological record of all sales invoices issued with per-entry print.",
     category: "sales",
     icon: FileText,
   },
@@ -137,14 +146,14 @@ export const ALL_REPORTS: ReportDef[] = [
   {
     id: "expenses-summary",
     title: "Expenses Summary",
-    description: "Overview of all operating expenses grouped by expense category.",
+    description: "Overview of all operating expenses grouped by category with per-entry vouchers.",
     category: "expenses",
     icon: PieChart,
   },
   {
     id: "purchase-summary",
     title: "Purchase Summary",
-    description: "All vendor purchase orders and stock purchase bills.",
+    description: "All vendor purchase orders and stock purchase bills with per-entry print.",
     category: "expenses",
     icon: ArrowUpRight,
   },
@@ -251,15 +260,306 @@ export const ALL_REPORTS: ReportDef[] = [
   },
 ];
 
+function buildAllEntries(data: any): PrintableEntry[] {
+  if (!data) return [];
+  const entries: PrintableEntry[] = [];
+
+  // 1. Opening Balances (Accounts + Bank Accounts)
+  const seenAccNames = new Set<string>();
+  (data.accounts || []).forEach((acc: any) => {
+    const ob = Number(acc.opening_balance || 0);
+    seenAccNames.add((acc.name || "").toLowerCase().trim());
+    if (Math.abs(ob) < 0.01) return;
+    const isDebit = ["ASSET", "EXPENSE"].includes((acc.type || "").toUpperCase());
+    entries.push({
+      id: `ob-${acc.id}`,
+      entryType: "Opening Balance",
+      reference: acc.code ? `OB-${acc.code}` : `OB-${String(acc.id).slice(0, 6).toUpperCase()}`,
+      date: (acc.created_at || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+      party: `${acc.name} (${acc.type})`,
+      description: `Opening balance for ${acc.name} (${acc.sub_type || acc.type})`,
+      status: "POSTED",
+      amount: Math.abs(ob),
+      balanceSheetImpact: [
+        { account: acc.name, effect: isDebit ? "Debit" : "Credit", amount: Math.abs(ob), statement: "Balance Sheet" },
+        { account: "Opening Balance Equity", effect: isDebit ? "Credit" : "Debit", amount: Math.abs(ob), statement: "Balance Sheet" },
+      ],
+    });
+  });
+
+  (data.bankAccounts || []).forEach((ba: any) => {
+    const ob = Number(ba.opening_balance || 0);
+    const bName = ba.bank_name || ba.name || "Bank Account";
+    if (ob <= 0 || seenAccNames.has(bName.toLowerCase().trim())) return;
+    entries.push({
+      id: `ob-ba-${ba.id}`,
+      entryType: "Opening Balance",
+      reference: `OB-BNK-${String(ba.id).slice(0, 5).toUpperCase()}`,
+      date: (ba.created_at || "").slice(0, 10),
+      party: `${bName} (${ba.account_number || "Bank"})`,
+      description: `Opening bank balance for ${bName}`,
+      status: "POSTED",
+      amount: ob,
+      balanceSheetImpact: [
+        { account: bName, effect: "Debit", amount: ob, statement: "Balance Sheet" },
+        { account: "Opening Balance Equity", effect: "Credit", amount: ob, statement: "Balance Sheet" },
+      ],
+    });
+  });
+
+  // 2. Stock Purchases
+  (data.bills || []).forEach((b: any) => {
+    const amt = Number(b.total_amount || 0);
+    const isPaid = (b.status || "").toUpperCase() === "PAID";
+    entries.push({
+      id: `sp-${b.id}`,
+      entryType: "Stock Purchase",
+      reference: b.number || b.reference || `BILL-${String(b.id).slice(0, 6)}`,
+      date: (b.bill_date || b.date || b.created_at || "").slice(0, 10),
+      party: b.vendor_name || b.vendor_id_name || "Vendor",
+      description: b.notes || b.reference || "Inventory stock purchase",
+      status: b.status || "RECEIVED",
+      amount: amt,
+      taxAmount: Number(b.tax_amount || 0) || undefined,
+      lines: b.lines,
+      balanceSheetImpact: isPaid
+        ? [
+            { account: "Inventory / Stock Purchases", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+            { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+          ]
+        : [
+            { account: "Inventory / Stock Purchases", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+            { account: "Accounts Payable", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+          ],
+    });
+  });
+
+  // 3. Purchase Orders
+  (data.purchaseOrders || []).forEach((po: any) => {
+    const amt = Number(po.total_amount || 0);
+    const st = (po.status || "DRAFT").toUpperCase();
+    const isPaid = st === "PAID";
+    entries.push({
+      id: `po-${po.id}`,
+      entryType: "Purchase Order",
+      reference: po.number || `PO-${String(po.id).slice(0, 6)}`,
+      date: (po.order_date || po.created_at || "").slice(0, 10),
+      party: po.vendor_name || po.vendor_id_name || "Vendor",
+      description: po.notes || "Vendor purchase order",
+      status: st,
+      amount: amt,
+      taxAmount: Number(po.tax_amount || 0) || undefined,
+      lines: po.lines,
+      balanceSheetImpact: ["RECEIVED", "BILLED", "PAID"].includes(st)
+        ? isPaid
+          ? [
+              { account: "Inventory / Stock Purchases", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+              { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+            ]
+          : [
+              { account: "Inventory / Stock Purchases", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+              { account: "Accounts Payable", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+            ]
+        : undefined,
+    });
+  });
+
+  // 4. Sales Invoices
+  (data.invoices || []).forEach((inv: any) => {
+    const amt = Number(inv.total_amount || 0);
+    const st = (inv.status || "DRAFT").toUpperCase();
+    const isPaid = st === "PAID";
+    entries.push({
+      id: `inv-${inv.id}`,
+      entryType: "Sales Invoice",
+      reference: inv.invoice_number || `INV-${String(inv.id).slice(0, 6)}`,
+      date: (inv.issue_date || inv.created_at || "").slice(0, 10),
+      party: inv.customer_name || "Customer",
+      description: inv.notes || "Sales invoice",
+      status: st,
+      amount: amt,
+      taxAmount: Number(inv.tax_amount || 0) || undefined,
+      balanceSheetImpact:
+        st !== "DRAFT" && st !== "CANCELLED"
+          ? isPaid
+            ? [
+                { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                { account: "Sales Revenue (→ Retained Earnings)", effect: "Credit", amount: amt, statement: "Income Statement" },
+              ]
+            : [
+                { account: "Accounts Receivable", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                { account: "Sales Revenue (→ Retained Earnings)", effect: "Credit", amount: amt, statement: "Income Statement" },
+              ]
+          : undefined,
+    });
+  });
+
+  // 5. Customer Receipts / Payments
+  const seenRefs = new Set<string>();
+  (data.receipts || []).forEach((r: any) => {
+    const amt = Number(r.amount || 0);
+    if (r.number) seenRefs.add(r.number);
+    entries.push({
+      id: `rcp-${r.id}`,
+      entryType: "Customer Receipt",
+      reference: r.number || `RCP-${String(r.id).slice(0, 6)}`,
+      date: (r.date || r.created_at || "").slice(0, 10),
+      party: r.customer_name || "Customer",
+      description: r.notes || "Customer payment received",
+      status: r.status || "COMPLETED",
+      paymentMethod: r.payment_method,
+      amount: amt,
+      balanceSheetImpact: [
+        { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+        { account: "Accounts Receivable", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+      ],
+    });
+  });
+  (data.payments || []).forEach((p: any) => {
+    if (p.reference && seenRefs.has(p.reference)) return;
+    const amt = Number(p.amount || 0);
+    entries.push({
+      id: `cp-${p.id}`,
+      entryType: "Customer Receipt",
+      reference: p.reference || `RCP-${String(p.id).slice(0, 6)}`,
+      date: (p.date || p.created_at || "").slice(0, 10),
+      party: p.customer_name || "Customer",
+      description: p.notes || "Customer payment received",
+      status: p.status || "COMPLETED",
+      paymentMethod: p.payment_method,
+      amount: amt,
+      balanceSheetImpact: [
+        { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+        { account: "Accounts Receivable", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+      ],
+    });
+  });
+
+  // 6. Vendor Payments
+  (data.vendorPayments || []).forEach((vp: any) => {
+    const amt = Number(vp.amount || 0);
+    entries.push({
+      id: `vp-${vp.id}`,
+      entryType: "Vendor Payment",
+      reference: vp.number || `VPAY-${String(vp.id).slice(0, 6)}`,
+      date: (vp.date || vp.created_at || "").slice(0, 10),
+      party: vp.vendor_name || "Vendor",
+      description: vp.notes || "Vendor bill settlement",
+      status: vp.status || "COMPLETED",
+      paymentMethod: vp.payment_method,
+      amount: amt,
+      balanceSheetImpact: [
+        { account: "Accounts Payable", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+        { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+      ],
+    });
+  });
+
+  // 7. Business Expenses
+  (data.expenses || []).forEach((e: any) => {
+    const amt = Number(e.amount || 0);
+    entries.push({
+      id: `exp-${e.id}`,
+      entryType: "Business Expense",
+      reference: `EXP-${String(e.id).slice(0, 6).toUpperCase()}`,
+      date: (e.date || e.created_at || "").slice(0, 10),
+      party: e.vendor || e.category || "Expense",
+      description: e.description || e.category || "Business expense",
+      status: "PAID",
+      amount: amt,
+      balanceSheetImpact: [
+        { account: e.category || "Operating Expense", effect: "Debit", amount: amt, statement: "Income Statement" },
+        { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+      ],
+    });
+  });
+
+  // 8. Cash / Bank Transactions (excluding receipts/vendor_payments already listed)
+  (data.transactions || []).forEach((t: any) => {
+    if (t.source === "receipt" || t.source === "vendor_payment") return;
+    const amt = Number(t.amount || 0);
+    const isIn = t.direction === "inflow";
+    entries.push({
+      id: `tx-${t.id}`,
+      entryType: "Cash / Bank Transaction",
+      reference: `TX-${String(t.id).slice(0, 6).toUpperCase()}`,
+      date: (t.occurred_on || t.created_at || "").slice(0, 10),
+      party: t.counterparty || t.category || (isIn ? "Money In" : "Money Out"),
+      description: t.note || t.category || "",
+      status: isIn ? "INFLOW" : "OUTFLOW",
+      amount: amt,
+      balanceSheetImpact: isIn
+        ? [
+            { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+            { account: t.category || "Revenue / Equity", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+          ]
+        : [
+            { account: t.category || "Expense", effect: "Debit", amount: amt, statement: "Income Statement" },
+            { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+          ],
+    });
+  });
+
+  // 9. Journal Entries
+  (data.journalEntries || []).forEach((je: any) => {
+    const amt = Number(je.total_amount || 0);
+    entries.push({
+      id: `je-${je.id}`,
+      entryType: "Journal Entry",
+      reference: je.reference || `JV-${String(je.id).slice(0, 6).toUpperCase()}`,
+      date: (je.date || je.created_at || "").slice(0, 10),
+      party: je.description || "Journal Voucher",
+      description: je.description,
+      status: je.status || "POSTED",
+      amount: amt,
+      lines: (je.lines || []).map((l: any) => ({
+        description: l.account_name || l.account_id,
+        debit: Number(l.debit || 0),
+        credit: Number(l.credit || 0),
+      })),
+      balanceSheetImpact: (je.lines || []).map((l: any) => ({
+        account: l.account_name || l.account_id,
+        effect: Number(l.debit || 0) > 0 ? ("Debit" as const) : ("Credit" as const),
+        amount: Math.max(Number(l.debit || 0), Number(l.credit || 0)),
+        statement: ["REVENUE", "EXPENSE"].includes((l.account_type || "").toUpperCase())
+          ? ("Income Statement" as const)
+          : ("Balance Sheet" as const),
+      })),
+    });
+  });
+
+  return entries.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+}
+
 export function ProfitBooksReportsHub() {
   const [selectedReport, setSelectedReport] = useState<ReportDef | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
-  const [activeTab, setActiveTab] = useState<string>("financial");
+  const [activeTab, setActiveTab] = useState<string>("entries");
+  const [entryTypeFilter, setEntryTypeFilter] = useState<string>("ALL");
+  const reportBodyRef = useRef<HTMLDivElement>(null);
+  const allEntriesRef = useRef<HTMLDivElement>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ["reports_data"],
     queryFn: () => getReportsData(),
   });
+
+  const allEntries = useMemo(() => buildAllEntries(data), [data]);
+
+  const filteredEntries = useMemo(() => {
+    return allEntries.filter((e) => {
+      if (entryTypeFilter !== "ALL" && e.entryType !== entryTypeFilter) return false;
+      if (!searchTerm) return true;
+      const q = searchTerm.toLowerCase();
+      return (
+        e.reference.toLowerCase().includes(q) ||
+        e.party.toLowerCase().includes(q) ||
+        e.entryType.toLowerCase().includes(q) ||
+        (e.description || "").toLowerCase().includes(q) ||
+        (e.status || "").toLowerCase().includes(q)
+      );
+    });
+  }, [allEntries, entryTypeFilter, searchTerm]);
 
   const filteredReports = ALL_REPORTS.filter((r) => {
     const matchesSearch =
@@ -272,6 +572,19 @@ export function ProfitBooksReportsHub() {
     searchTerm ? true : r.category === activeTab
   );
 
+  const entryTypes = [
+    "ALL",
+    "Opening Balance",
+    "Stock Purchase",
+    "Purchase Order",
+    "Sales Invoice",
+    "Customer Receipt",
+    "Vendor Payment",
+    "Business Expense",
+    "Cash / Bank Transaction",
+    "Journal Entry",
+  ];
+
   return (
     <div className="space-y-6">
       {/* Search Bar */}
@@ -279,86 +592,213 @@ export function ProfitBooksReportsHub() {
         <div className="relative w-full sm:w-96">
           <Search className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input
-            placeholder="Search all 25+ financial reports..."
+            placeholder={
+              activeTab === "entries"
+                ? "Search entries by ref #, vendor, customer, or type..."
+                : "Search all 25+ financial reports..."
+            }
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="pl-9"
           />
         </div>
-        <div className="text-xs text-muted-foreground">
-          Showing {reportsByTab.length} reports
+        <div className="flex items-center gap-2">
+          {activeTab === "entries" && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                printReportContainer(
+                  "All Accounting Entries Register",
+                  `Complete printable log of ${filteredEntries.length} accounting entries`,
+                  allEntriesRef.current,
+                  data?.company
+                )
+              }
+              className="gap-1.5"
+            >
+              <Printer className="h-4 w-4" />
+              Print Register
+            </Button>
+          )}
+          <div className="text-xs text-muted-foreground">
+            {activeTab === "entries"
+              ? `${filteredEntries.length} printable entries`
+              : `Showing ${reportsByTab.length} reports`}
+          </div>
         </div>
       </div>
 
       {/* Tabs */}
-      {!searchTerm && (
-        <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList className="grid grid-cols-3 sm:grid-cols-6 h-auto p-1 bg-muted/60">
-            <TabsTrigger value="financial" className="text-xs py-2">Financial</TabsTrigger>
-            <TabsTrigger value="sales" className="text-xs py-2">Sales</TabsTrigger>
-            <TabsTrigger value="expenses" className="text-xs py-2">Expenses</TabsTrigger>
-            <TabsTrigger value="transactions" className="text-xs py-2">Transactions</TabsTrigger>
-            <TabsTrigger value="inventory" className="text-xs py-2">Inventory</TabsTrigger>
-            <TabsTrigger value="payroll" className="text-xs py-2">Payroll</TabsTrigger>
-          </TabsList>
-        </Tabs>
-      )}
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
+        <TabsList className="grid grid-cols-2 sm:grid-cols-7 h-auto p-1 bg-muted/60">
+          <TabsTrigger value="entries" className="text-xs py-2 gap-1">
+            <Receipt className="h-3.5 w-3.5" />
+            All Entries ({allEntries.length})
+          </TabsTrigger>
+          <TabsTrigger value="financial" className="text-xs py-2">Financial</TabsTrigger>
+          <TabsTrigger value="sales" className="text-xs py-2">Sales</TabsTrigger>
+          <TabsTrigger value="expenses" className="text-xs py-2">Expenses</TabsTrigger>
+          <TabsTrigger value="transactions" className="text-xs py-2">Transactions</TabsTrigger>
+          <TabsTrigger value="inventory" className="text-xs py-2">Inventory</TabsTrigger>
+          <TabsTrigger value="payroll" className="text-xs py-2">Payroll</TabsTrigger>
+        </TabsList>
+      </Tabs>
 
-      {/* Reports Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {reportsByTab.map((report) => {
-          const Icon = report.icon;
-          const content = (
-            <Card
-              className="h-full hover:border-primary/50 transition-all hover:shadow-md cursor-pointer border-border group"
-              onClick={() => {
-                if (!report.directHref) setSelectedReport(report);
-              }}
-            >
-              <CardHeader className="flex flex-row items-start space-x-3 pb-2">
-                <div className="p-2.5 bg-primary/10 rounded-xl group-hover:bg-primary/20 transition-colors text-primary">
-                  <Icon className="h-5 w-5" />
-                </div>
-                <div>
-                  <CardTitle className="text-base font-semibold leading-tight group-hover:text-primary transition-colors">
-                    {report.title}
-                  </CardTitle>
-                  <CardDescription className="text-xs mt-1 line-clamp-2">
-                    {report.description}
-                  </CardDescription>
-                </div>
-              </CardHeader>
-            </Card>
-          );
+      {/* ALL ENTRIES PRINTABLE REGISTER TAB */}
+      {activeTab === "entries" ? (
+        <div className="space-y-4">
+          {/* Type Filter Pills */}
+          <div className="flex flex-wrap gap-1.5">
+            {entryTypes.map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setEntryTypeFilter(t)}
+                className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
+                  entryTypeFilter === t
+                    ? "bg-[#0B3D2B] text-white border-[#0B3D2B]"
+                    : "bg-background text-muted-foreground border-border hover:text-foreground"
+                }`}
+              >
+                {t === "ALL" ? "All Entry Types" : t}
+              </button>
+            ))}
+          </div>
 
-          if (report.directHref) {
-            return (
-              <Link key={report.id} href={report.directHref} className="block">
-                {content}
-              </Link>
+          <Card className="border-border shadow-sm">
+            <CardContent className="p-0" ref={allEntriesRef}>
+              {isLoading ? (
+                <div className="py-12 text-center text-muted-foreground">Loading all accounting entries...</div>
+              ) : filteredEntries.length === 0 ? (
+                <div className="py-12 text-center text-muted-foreground">
+                  No accounting entries found for this filter.
+                </div>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Date</TableHead>
+                      <TableHead>Entry Type</TableHead>
+                      <TableHead>Ref #</TableHead>
+                      <TableHead>Account / Party</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead className="text-right">Amount</TableHead>
+                      <TableHead className="text-right no-print">Print</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {filteredEntries.map((entry) => (
+                      <TableRow key={entry.id}>
+                        <TableCell className="text-xs whitespace-nowrap">{entry.date || "-"}</TableCell>
+                        <TableCell>
+                          <span className="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-900">
+                            {entry.entryType}
+                          </span>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs font-semibold">{entry.reference}</TableCell>
+                        <TableCell>
+                          <div className="font-medium text-sm">{entry.party}</div>
+                          {entry.description && (
+                            <div className="text-xs text-muted-foreground line-clamp-1">{entry.description}</div>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <span className="text-xs px-2 py-0.5 rounded font-medium bg-muted">
+                            {entry.status || "RECORDED"}
+                          </span>
+                        </TableCell>
+                        <TableCell className="text-right font-mono font-semibold">
+                          {money(entry.amount)}
+                        </TableCell>
+                        <TableCell className="text-right no-print">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 gap-1.5 text-xs"
+                            onClick={() => printEntryVoucher(entry, data?.company)}
+                          >
+                            <Printer className="h-3.5 w-3.5" />
+                            Print
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      ) : (
+        /* Reports Grid */
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {reportsByTab.map((report) => {
+            const Icon = report.icon;
+            const content = (
+              <Card
+                className="h-full hover:border-primary/50 transition-all hover:shadow-md cursor-pointer border-border group"
+                onClick={() => {
+                  if (!report.directHref) setSelectedReport(report);
+                }}
+              >
+                <CardHeader className="flex flex-row items-start space-x-3 pb-2">
+                  <div className="p-2.5 bg-primary/10 rounded-xl group-hover:bg-primary/20 transition-colors text-primary">
+                    <Icon className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <CardTitle className="text-base font-semibold leading-tight group-hover:text-primary transition-colors">
+                      {report.title}
+                    </CardTitle>
+                    <CardDescription className="text-xs mt-1 line-clamp-2">
+                      {report.description}
+                    </CardDescription>
+                  </div>
+                </CardHeader>
+              </Card>
             );
-          }
 
-          return <div key={report.id}>{content}</div>;
-        })}
-      </div>
+            if (report.directHref) {
+              return (
+                <Link key={report.id} href={report.directHref} className="block">
+                  {content}
+                </Link>
+              );
+            }
+
+            return <div key={report.id}>{content}</div>;
+          })}
+        </div>
+      )}
 
       {/* Report Viewer Modal */}
       {selectedReport && (
         <Dialog open={!!selectedReport} onOpenChange={(open) => !open && setSelectedReport(null)}>
           <DialogContent className="max-w-4xl max-h-[85vh] overflow-y-auto">
-            <DialogHeader className="flex flex-row items-center justify-between pb-3 border-b">
+            <DialogHeader className="flex flex-row items-center justify-between pb-3 border-b pr-8">
               <div>
                 <DialogTitle className="text-xl font-bold">{selectedReport.title}</DialogTitle>
                 <p className="text-xs text-muted-foreground mt-0.5">{selectedReport.description}</p>
               </div>
-              <Button size="sm" variant="outline" onClick={() => window.print()} className="gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  printReportContainer(
+                    selectedReport.title,
+                    selectedReport.description,
+                    reportBodyRef.current,
+                    data?.company
+                  )
+                }
+                className="gap-1.5"
+              >
                 <Printer className="h-4 w-4" />
-                Print / Export
+                Print Full Report
               </Button>
             </DialogHeader>
 
-            <div className="mt-4">
+            <div className="mt-4" ref={reportBodyRef}>
               {isLoading ? (
                 <div className="py-12 text-center text-muted-foreground">Loading report data...</div>
               ) : (
@@ -372,22 +812,83 @@ export function ProfitBooksReportsHub() {
   );
 }
 
+function RowPrintBtn({ onClick }: { onClick: () => void }) {
+  return (
+    <Button
+      size="icon"
+      variant="ghost"
+      className="h-7 w-7 no-print"
+      title="Print this entry"
+      onClick={onClick}
+    >
+      <Printer className="h-3.5 w-3.5" />
+    </Button>
+  );
+}
+
 function ReportViewerContent({ reportId, data }: { reportId: string; data: any }) {
+  const company = data?.company;
+  const accounts = data?.accounts || [];
+  const bankAccounts = data?.bankAccounts || [];
   const invoices = data?.invoices || [];
   const payments = data?.payments || [];
+  const receipts = data?.receipts || [];
   const bills = data?.bills || [];
   const purchaseOrders = data?.purchaseOrders || [];
   const expenses = data?.expenses || [];
   const products = data?.products || [];
-  const warehouses = data?.warehouses || [];
-  const payrollRuns = data?.payrollRuns || [];
   const employees = data?.employees || [];
   const transactions = data?.transactions || [];
+
+  // 0. Opening Balances Report
+  if (reportId === "opening-balances") {
+    const obEntries = buildAllEntries({ accounts, bankAccounts });
+    const totalOb = obEntries.reduce((s, e) => s + e.amount, 0);
+    return (
+      <div className="space-y-4">
+        <div className="p-4 bg-muted/30 rounded-lg flex justify-between items-center">
+          <span className="font-medium">Total Opening Balances Recorded</span>
+          <span className="text-2xl font-bold text-emerald-700">{money(totalOb)}</span>
+        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Ref #</TableHead>
+              <TableHead>Account</TableHead>
+              <TableHead>Date</TableHead>
+              <TableHead className="text-right">Opening Balance</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {obEntries.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={5} className="text-center py-6 text-muted-foreground">
+                  No opening balances recorded yet. Set opening balances in Chart of Accounts or Banking.
+                </TableCell>
+              </TableRow>
+            ) : (
+              obEntries.map((entry) => (
+                <TableRow key={entry.id}>
+                  <TableCell className="font-mono text-xs">{entry.reference}</TableCell>
+                  <TableCell className="font-medium">{entry.party}</TableCell>
+                  <TableCell className="text-xs">{entry.date}</TableCell>
+                  <TableCell className="text-right font-semibold">{money(entry.amount)}</TableCell>
+                  <TableCell className="text-right no-print">
+                    <RowPrintBtn onClick={() => printEntryVoucher(entry, company)} />
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+    );
+  }
 
   // 1. Sales Register
   if (reportId === "sales-register") {
     const totalSales = invoices.reduce((s: number, i: any) => s + Number(i.total_amount || 0), 0);
-    const totalTax = invoices.reduce((s: number, i: any) => s + Number(i.tax_amount || 0), 0);
     return (
       <div className="space-y-4">
         <div className="grid grid-cols-2 gap-4">
@@ -409,22 +910,56 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
               <TableHead className="text-right">Tax</TableHead>
               <TableHead className="text-right">Total Amount</TableHead>
               <TableHead>Status</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {invoices.length === 0 ? (
-              <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No invoices recorded</TableCell></TableRow>
+              <TableRow><TableCell colSpan={7} className="text-center py-6 text-muted-foreground">No invoices recorded</TableCell></TableRow>
             ) : (
-              invoices.map((inv: any) => (
-                <TableRow key={inv.id}>
-                  <TableCell className="font-mono text-xs font-semibold">{inv.invoice_number}</TableCell>
-                  <TableCell>{inv.customer_name || "Customer"}</TableCell>
-                  <TableCell className="text-xs">{inv.issue_date?.slice(0, 10)}</TableCell>
-                  <TableCell className="text-right">{money(inv.tax_amount)}</TableCell>
-                  <TableCell className="text-right font-semibold">{money(inv.total_amount)}</TableCell>
-                  <TableCell><span className="text-xs px-2 py-0.5 rounded font-medium bg-muted">{inv.status}</span></TableCell>
-                </TableRow>
-              ))
+              invoices.map((inv: any) => {
+                const amt = Number(inv.total_amount || 0);
+                const isPaid = (inv.status || "").toUpperCase() === "PAID";
+                return (
+                  <TableRow key={inv.id}>
+                    <TableCell className="font-mono text-xs font-semibold">{inv.invoice_number}</TableCell>
+                    <TableCell>{inv.customer_name || "Customer"}</TableCell>
+                    <TableCell className="text-xs">{inv.issue_date?.slice(0, 10)}</TableCell>
+                    <TableCell className="text-right">{money(inv.tax_amount)}</TableCell>
+                    <TableCell className="text-right font-semibold">{money(amt)}</TableCell>
+                    <TableCell><span className="text-xs px-2 py-0.5 rounded font-medium bg-muted">{inv.status}</span></TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onClick={() =>
+                          printEntryVoucher(
+                            {
+                              id: inv.id,
+                              entryType: "Sales Invoice",
+                              reference: inv.invoice_number || inv.id,
+                              date: inv.issue_date?.slice(0, 10) || "",
+                              party: inv.customer_name || "Customer",
+                              description: inv.notes || "Sales Invoice",
+                              status: inv.status,
+                              amount: amt,
+                              taxAmount: Number(inv.tax_amount || 0) || undefined,
+                              balanceSheetImpact: isPaid
+                                ? [
+                                    { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                                    { account: "Sales Revenue (→ Retained Earnings)", effect: "Credit", amount: amt, statement: "Income Statement" },
+                                  ]
+                                : [
+                                    { account: "Accounts Receivable", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                                    { account: "Sales Revenue (→ Retained Earnings)", effect: "Credit", amount: amt, statement: "Income Statement" },
+                                  ],
+                            },
+                            company
+                          )
+                        }
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })
             )}
           </TableBody>
         </Table>
@@ -434,6 +969,7 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
 
   // 2. Invoice Settlement
   if (reportId === "invoice-settlement") {
+    const combined = [...receipts, ...payments];
     return (
       <div className="space-y-4">
         <Table>
@@ -444,21 +980,49 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
               <TableHead>Date</TableHead>
               <TableHead>Payment Mode</TableHead>
               <TableHead className="text-right">Amount Received</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {payments.length === 0 ? (
-              <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">No receipts recorded</TableCell></TableRow>
+            {combined.length === 0 ? (
+              <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No receipts recorded</TableCell></TableRow>
             ) : (
-              payments.map((p: any) => (
-                <TableRow key={p.id}>
-                  <TableCell className="font-mono text-xs">{p.reference || "Receipt"}</TableCell>
-                  <TableCell>{p.customer_name || "Customer"}</TableCell>
-                  <TableCell className="text-xs">{p.date?.slice(0, 10)}</TableCell>
-                  <TableCell className="text-xs">{p.payment_method}</TableCell>
-                  <TableCell className="text-right font-bold text-emerald-700">{money(p.amount)}</TableCell>
-                </TableRow>
-              ))
+              combined.map((p: any) => {
+                const amt = Number(p.amount || 0);
+                return (
+                  <TableRow key={p.id}>
+                    <TableCell className="font-mono text-xs">{p.number || p.reference || "Receipt"}</TableCell>
+                    <TableCell>{p.customer_name || "Customer"}</TableCell>
+                    <TableCell className="text-xs">{p.date?.slice(0, 10)}</TableCell>
+                    <TableCell className="text-xs">{p.payment_method}</TableCell>
+                    <TableCell className="text-right font-bold text-emerald-700">{money(amt)}</TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onClick={() =>
+                          printEntryVoucher(
+                            {
+                              id: p.id,
+                              entryType: "Customer Receipt",
+                              reference: p.number || p.reference || p.id,
+                              date: p.date?.slice(0, 10) || "",
+                              party: p.customer_name || "Customer",
+                              description: p.notes || "Customer payment receipt",
+                              status: p.status || "COMPLETED",
+                              paymentMethod: p.payment_method,
+                              amount: amt,
+                              balanceSheetImpact: [
+                                { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                                { account: "Accounts Receivable", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                              ],
+                            },
+                            company
+                          )
+                        }
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })
             )}
           </TableBody>
         </Table>
@@ -515,22 +1079,46 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
               <TableHead>Due Date</TableHead>
               <TableHead className="text-right">Outstanding Amount</TableHead>
               <TableHead>Aging</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {openInvoices.length === 0 ? (
-              <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">No overdue invoices! All customers are current.</TableCell></TableRow>
+              <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No overdue invoices! All customers are current.</TableCell></TableRow>
             ) : (
               openInvoices.map((inv: any) => {
                 const due = new Date(inv.due_date || inv.issue_date).getTime();
                 const diffDays = Math.max(0, Math.floor((today - due) / (1000 * 3600 * 24)));
+                const amt = Number(inv.total_amount || 0);
                 return (
                   <TableRow key={inv.id}>
                     <TableCell className="font-mono text-xs">{inv.invoice_number}</TableCell>
                     <TableCell>{inv.customer_name || "Customer"}</TableCell>
                     <TableCell className="text-xs">{inv.due_date?.slice(0, 10)}</TableCell>
-                    <TableCell className="text-right font-semibold">{money(inv.total_amount)}</TableCell>
-                    <TableCell><span className={`text-xs px-2 py-0.5 rounded font-medium ${diffDays > 60 ? 'bg-red-100 text-red-700' : 'bg-muted'}`}>{diffDays} days</span></TableCell>
+                    <TableCell className="text-right font-semibold">{money(amt)}</TableCell>
+                    <TableCell><span className={`text-xs px-2 py-0.5 rounded font-medium ${diffDays > 60 ? "bg-red-100 text-red-700" : "bg-muted"}`}>{diffDays} days</span></TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onClick={() =>
+                          printEntryVoucher(
+                            {
+                              id: inv.id,
+                              entryType: "Sales Invoice",
+                              reference: inv.invoice_number || inv.id,
+                              date: inv.issue_date?.slice(0, 10) || "",
+                              party: inv.customer_name || "Customer",
+                              description: `Outstanding receivable (${diffDays} days overdue)`,
+                              status: inv.status,
+                              amount: amt,
+                              balanceSheetImpact: [
+                                { account: "Accounts Receivable", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                              ],
+                            },
+                            company
+                          )
+                        }
+                      />
+                    </TableCell>
                   </TableRow>
                 );
               })
@@ -581,12 +1169,7 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
 
   // 5. Expenses Summary
   if (reportId === "expenses-summary") {
-    const catMap: Record<string, number> = {};
-    expenses.forEach((e: any) => {
-      const cat = e.category || "General";
-      catMap[cat] = (catMap[cat] || 0) + Number(e.amount || 0);
-    });
-    const totalExp = Object.values(catMap).reduce((a, b) => a + b, 0);
+    const totalExp = expenses.reduce((s: number, e: any) => s + Number(e.amount || 0), 0);
     return (
       <div className="space-y-4">
         <div className="p-4 bg-muted/30 rounded-lg flex justify-between items-center">
@@ -596,21 +1179,52 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Expense Category</TableHead>
-              <TableHead className="text-right">Share (%)</TableHead>
-              <TableHead className="text-right">Total Spent</TableHead>
+              <TableHead>Date</TableHead>
+              <TableHead>Vendor / Description</TableHead>
+              <TableHead>Category</TableHead>
+              <TableHead className="text-right">Amount</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {Object.entries(catMap).map(([cat, amt]) => (
-              <TableRow key={cat}>
-                <TableCell className="font-medium">{cat}</TableCell>
-                <TableCell className="text-right text-muted-foreground">
-                  {totalExp > 0 ? ((amt / totalExp) * 100).toFixed(1) + "%" : "0%"}
-                </TableCell>
-                <TableCell className="text-right font-semibold">{money(amt)}</TableCell>
-              </TableRow>
-            ))}
+            {expenses.length === 0 ? (
+              <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">No expenses recorded</TableCell></TableRow>
+            ) : (
+              expenses.map((e: any) => {
+                const amt = Number(e.amount || 0);
+                return (
+                  <TableRow key={e.id}>
+                    <TableCell className="text-xs">{e.date?.slice(0, 10)}</TableCell>
+                    <TableCell className="font-medium">{e.vendor || e.description || "Expense"}</TableCell>
+                    <TableCell className="text-xs">{e.category || "General"}</TableCell>
+                    <TableCell className="text-right font-semibold">{money(amt)}</TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onClick={() =>
+                          printEntryVoucher(
+                            {
+                              id: e.id,
+                              entryType: "Business Expense",
+                              reference: `EXP-${String(e.id).slice(0, 6).toUpperCase()}`,
+                              date: e.date?.slice(0, 10) || "",
+                              party: e.vendor || "Vendor",
+                              description: e.description || e.category,
+                              status: "PAID",
+                              amount: amt,
+                              balanceSheetImpact: [
+                                { account: e.category || "Operating Expense", effect: "Debit", amount: amt, statement: "Income Statement" },
+                                { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                              ],
+                            },
+                            company
+                          )
+                        }
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })
+            )}
           </TableBody>
         </Table>
       </div>
@@ -619,10 +1233,14 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
 
   // 6. Purchase Summary & Outstanding Bills
   if (reportId === "purchase-summary" || reportId === "outstanding-bills") {
-    const allPurchases = [...bills, ...purchaseOrders];
-    const displayList = reportId === "outstanding-bills" 
-      ? allPurchases.filter((p: any) => p.status !== "PAID")
-      : allPurchases;
+    const allPurchases = [
+      ...bills.map((b: any) => ({ ...b, _type: "Stock Purchase" as const })),
+      ...purchaseOrders.map((po: any) => ({ ...po, _type: "Purchase Order" as const })),
+    ];
+    const displayList =
+      reportId === "outstanding-bills"
+        ? allPurchases.filter((p: any) => p.status !== "PAID")
+        : allPurchases;
     return (
       <Table>
         <TableHeader>
@@ -632,21 +1250,55 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
             <TableHead>Date</TableHead>
             <TableHead>Status</TableHead>
             <TableHead className="text-right">Total Amount</TableHead>
+            <TableHead className="text-right no-print">Print</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {displayList.length === 0 ? (
-            <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">No purchases found</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No purchases found</TableCell></TableRow>
           ) : (
-            displayList.map((p: any) => (
-              <TableRow key={p.id}>
-                <TableCell className="font-mono text-xs">{p.number || p.reference || "PO"}</TableCell>
-                <TableCell>{p.vendor_name || p.vendor_id_name || "Vendor"}</TableCell>
-                <TableCell className="text-xs">{p.bill_date || p.order_date || p.date || p.created_at?.slice(0, 10)}</TableCell>
-                <TableCell><span className="text-xs px-2 py-0.5 rounded font-medium bg-muted">{p.status}</span></TableCell>
-                <TableCell className="text-right font-semibold">{money(p.total_amount)}</TableCell>
-              </TableRow>
-            ))
+            displayList.map((p: any) => {
+              const amt = Number(p.total_amount || 0);
+              const isPaid = (p.status || "").toUpperCase() === "PAID";
+              return (
+                <TableRow key={`${p._type}-${p.id}`}>
+                  <TableCell className="font-mono text-xs">{p.number || p.reference || "PO"}</TableCell>
+                  <TableCell>{p.vendor_name || p.vendor_id_name || "Vendor"}</TableCell>
+                  <TableCell className="text-xs">{p.bill_date || p.order_date || p.date || p.created_at?.slice(0, 10)}</TableCell>
+                  <TableCell><span className="text-xs px-2 py-0.5 rounded font-medium bg-muted">{p.status}</span></TableCell>
+                  <TableCell className="text-right font-semibold">{money(amt)}</TableCell>
+                  <TableCell className="text-right no-print">
+                    <RowPrintBtn
+                      onClick={() =>
+                        printEntryVoucher(
+                          {
+                            id: p.id,
+                            entryType: p._type,
+                            reference: p.number || p.reference || p.id,
+                            date: (p.bill_date || p.order_date || p.date || p.created_at || "").slice(0, 10),
+                            party: p.vendor_name || p.vendor_id_name || "Vendor",
+                            description: p.notes || p.reference,
+                            status: p.status,
+                            amount: amt,
+                            lines: p.lines,
+                            balanceSheetImpact: isPaid
+                              ? [
+                                  { account: "Inventory / Stock Purchases", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                                  { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                                ]
+                              : [
+                                  { account: "Inventory / Stock Purchases", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                                  { account: "Accounts Payable", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                                ],
+                          },
+                          company
+                        )
+                      }
+                    />
+                  </TableCell>
+                </TableRow>
+              );
+            })
           )}
         </TableBody>
       </Table>
@@ -693,10 +1345,14 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
 
   // 8. Product Wise Stock, Low Stock & Inventory Valuation
   if (reportId === "product-stock" || reportId === "low-stock" || reportId === "inventory-valuation" || reportId === "warehouse-stock") {
-    const list = reportId === "low-stock" 
-      ? products.filter((p: any) => Number(p.stock || p.quantity || 0) <= Number(p.reorder_level || 5))
-      : products;
-    const totalValuation = products.reduce((s: number, p: any) => s + (Number(p.stock || 0) * Number(p.cost_price || p.purchase_price || 0)), 0);
+    const list =
+      reportId === "low-stock"
+        ? products.filter((p: any) => Number(p.stock || p.quantity || 0) <= Number(p.reorder_level || 5))
+        : products;
+    const totalValuation = products.reduce(
+      (s: number, p: any) => s + Number(p.stock || 0) * Number(p.cost_price || p.purchase_price || 0),
+      0
+    );
 
     return (
       <div className="space-y-4">
@@ -714,22 +1370,46 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
               <TableHead className="text-right">Unit Cost</TableHead>
               <TableHead className="text-right">Stock on Hand</TableHead>
               <TableHead className="text-right">Valuation</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {list.length === 0 ? (
-              <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">No inventory items found</TableCell></TableRow>
+              <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No inventory items found</TableCell></TableRow>
             ) : (
               list.map((p: any) => {
                 const stock = Number(p.stock || p.quantity || 0);
                 const cost = Number(p.cost_price || p.purchase_price || 0);
+                const val = stock * cost;
                 return (
                   <TableRow key={p.id}>
                     <TableCell className="font-medium">{p.name}</TableCell>
                     <TableCell className="font-mono text-xs">{p.sku || p.code || "—"}</TableCell>
                     <TableCell className="text-right">{money(cost)}</TableCell>
                     <TableCell className="text-right font-semibold">{stock}</TableCell>
-                    <TableCell className="text-right font-bold">{money(stock * cost)}</TableCell>
+                    <TableCell className="text-right font-bold">{money(val)}</TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onClick={() =>
+                          printEntryVoucher(
+                            {
+                              id: p.id,
+                              entryType: "Inventory Item",
+                              reference: p.sku || p.code || `SKU-${String(p.id).slice(0, 5)}`,
+                              date: new Date().toISOString().slice(0, 10),
+                              party: p.name,
+                              description: `Stock on hand: ${stock} units @ ${money(cost)}`,
+                              status: stock > 0 ? "IN STOCK" : "OUT OF STOCK",
+                              amount: val,
+                              balanceSheetImpact: [
+                                { account: "Inventory Asset", effect: "Debit", amount: val, statement: "Balance Sheet" },
+                              ],
+                            },
+                            company
+                          )
+                        }
+                      />
+                    </TableCell>
                   </TableRow>
                 );
               })
@@ -754,26 +1434,56 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
               <TableHead className="text-right">Allowances</TableHead>
               <TableHead className="text-right">Deductions</TableHead>
               <TableHead className="text-right">Net Payable</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {employees.length === 0 ? (
-              <TableRow><TableCell colSpan={7} className="text-center py-6 text-muted-foreground">No employees found. Add employees in the Employees module.</TableCell></TableRow>
+              <TableRow><TableCell colSpan={8} className="text-center py-6 text-muted-foreground">No employees found. Add employees in the Employees module.</TableCell></TableRow>
             ) : (
               employees.map((e: any) => {
                 const basic = Number(e.basic_salary || 0);
                 const allow = Number(e.allowances || 0);
                 const ded = Number(e.deductions || 0);
                 const net = Math.max(0, basic + allow - ded);
+                const empName = `${e.first_name || ""} ${e.last_name || e.name || ""}`.trim();
                 return (
                   <TableRow key={e.id}>
-                    <TableCell className="font-medium">{e.first_name} {e.last_name || e.name}</TableCell>
+                    <TableCell className="font-medium">{empName}</TableCell>
                     <TableCell>{e.department || "General"}</TableCell>
                     <TableCell className="text-xs font-mono">{e.bank_name || "Bank"} · {e.account_number || "—"}</TableCell>
                     <TableCell className="text-right">{money(basic)}</TableCell>
                     <TableCell className="text-right text-emerald-700">+{money(allow)}</TableCell>
                     <TableCell className="text-right text-red-600">-{money(ded)}</TableCell>
                     <TableCell className="text-right font-bold text-emerald-700">{money(net)}</TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onClick={() =>
+                          printEntryVoucher(
+                            {
+                              id: e.id,
+                              entryType: "Payroll",
+                              reference: `PAY-${String(e.id).slice(0, 6).toUpperCase()}`,
+                              date: new Date().toISOString().slice(0, 10),
+                              party: empName,
+                              description: `Department: ${e.department || "General"} | Bank: ${e.bank_name || "-"} (${e.account_number || "-"})`,
+                              status: "PAYABLE",
+                              amount: net,
+                              lines: [
+                                { description: "Basic Salary", quantity: 1, unit_price: basic, amount: basic },
+                                { description: "Allowances", quantity: 1, unit_price: allow, amount: allow },
+                                { description: "Deductions (Tax / Pension)", quantity: 1, unit_price: -ded, amount: -ded },
+                              ],
+                              balanceSheetImpact: [
+                                { account: "Payroll & Salaries Expense", effect: "Debit", amount: net, statement: "Income Statement" },
+                                { account: "Cash / Bank", effect: "Credit", amount: net, statement: "Balance Sheet" },
+                              ],
+                            },
+                            company
+                          )
+                        }
+                      />
+                    </TableCell>
                   </TableRow>
                 );
               })
@@ -795,21 +1505,51 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
             <TableHead>Category</TableHead>
             <TableHead className="text-right">Cash In (₦)</TableHead>
             <TableHead className="text-right">Cash Out (₦)</TableHead>
+            <TableHead className="text-right no-print">Print</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {transactions.length === 0 ? (
-            <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">No transactions found</TableCell></TableRow>
+            <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No transactions found</TableCell></TableRow>
           ) : (
             transactions.map((t: any) => {
               const isIn = t.direction === "inflow";
+              const amt = Number(t.amount || 0);
               return (
                 <TableRow key={t.id}>
                   <TableCell className="text-xs">{t.occurred_on?.slice(0, 10)}</TableCell>
                   <TableCell className="text-sm">{t.note || t.counterparty || "Transaction"}</TableCell>
                   <TableCell className="text-xs text-muted-foreground">{t.category}</TableCell>
-                  <TableCell className="text-right text-emerald-700 font-semibold">{isIn ? money(t.amount) : ""}</TableCell>
-                  <TableCell className="text-right text-red-600 font-semibold">{!isIn ? money(t.amount) : ""}</TableCell>
+                  <TableCell className="text-right text-emerald-700 font-semibold">{isIn ? money(amt) : ""}</TableCell>
+                  <TableCell className="text-right text-red-600 font-semibold">{!isIn ? money(amt) : ""}</TableCell>
+                  <TableCell className="text-right no-print">
+                    <RowPrintBtn
+                      onClick={() =>
+                        printEntryVoucher(
+                          {
+                            id: t.id,
+                            entryType: "Cash / Bank Transaction",
+                            reference: `TX-${String(t.id).slice(0, 6).toUpperCase()}`,
+                            date: t.occurred_on?.slice(0, 10) || "",
+                            party: t.counterparty || t.category || "Transaction",
+                            description: t.note || t.category,
+                            status: isIn ? "INFLOW" : "OUTFLOW",
+                            amount: amt,
+                            balanceSheetImpact: isIn
+                              ? [
+                                  { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                                  { account: t.category || "Revenue / Equity", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                                ]
+                              : [
+                                  { account: t.category || "Expense", effect: "Debit", amount: amt, statement: "Income Statement" },
+                                  { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                                ],
+                          },
+                          company
+                        )
+                      }
+                    />
+                  </TableCell>
                 </TableRow>
               );
             })
