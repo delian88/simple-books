@@ -26,6 +26,7 @@ import {
   BarChart3,
   DollarSign,
   Receipt,
+  Eye,
 } from "lucide-react";
 import Link from "next/link";
 
@@ -533,6 +534,7 @@ function buildAllEntries(data: any): PrintableEntry[] {
 
 export function ProfitBooksReportsHub() {
   const [selectedReport, setSelectedReport] = useState<ReportDef | null>(null);
+  const [selectedEntry, setSelectedEntry] = useState<PrintableEntry | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
   const [activeTab, setActiveTab] = useState<string>("entries");
   const [entryTypeFilter, setEntryTypeFilter] = useState<string>("ALL");
@@ -684,19 +686,25 @@ export function ProfitBooksReportsHub() {
                       <TableHead>Account / Party</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead className="text-right">Amount</TableHead>
-                      <TableHead className="text-right no-print">Print</TableHead>
+                      <TableHead className="text-right no-print">Actions</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {filteredEntries.map((entry) => (
-                      <TableRow key={entry.id}>
+                      <TableRow
+                        key={entry.id}
+                        className="cursor-pointer hover:bg-muted/50 transition-colors"
+                        onClick={() => setSelectedEntry(entry)}
+                      >
                         <TableCell className="text-xs whitespace-nowrap">{entry.date || "-"}</TableCell>
                         <TableCell>
                           <span className="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-900">
                             {entry.entryType}
                           </span>
                         </TableCell>
-                        <TableCell className="font-mono text-xs font-semibold">{entry.reference}</TableCell>
+                        <TableCell className="font-mono text-xs font-semibold text-primary underline-offset-2 hover:underline">
+                          {entry.reference}
+                        </TableCell>
                         <TableCell>
                           <div className="font-medium text-sm">{entry.party}</div>
                           {entry.description && (
@@ -711,16 +719,27 @@ export function ProfitBooksReportsHub() {
                         <TableCell className="text-right font-mono font-semibold">
                           {money(entry.amount)}
                         </TableCell>
-                        <TableCell className="text-right no-print">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-8 gap-1.5 text-xs"
-                            onClick={() => printEntryVoucher(entry, data?.company)}
-                          >
-                            <Printer className="h-3.5 w-3.5" />
-                            Print
-                          </Button>
+                        <TableCell className="text-right no-print" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-8 gap-1 text-xs"
+                              onClick={() => setSelectedEntry(entry)}
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              Details
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 gap-1.5 text-xs"
+                              onClick={() => printEntryVoucher(entry, data?.company)}
+                            >
+                              <Printer className="h-3.5 w-3.5" />
+                              Print
+                            </Button>
+                          </div>
                         </TableCell>
                       </TableRow>
                     ))}
@@ -802,8 +821,201 @@ export function ProfitBooksReportsHub() {
               {isLoading ? (
                 <div className="py-12 text-center text-muted-foreground">Loading report data...</div>
               ) : (
-                <ReportViewerContent reportId={selectedReport.id} data={data} />
+                <ReportViewerContent
+                  reportId={selectedReport.id}
+                  data={data}
+                  onSelectEntry={(entry) => setSelectedEntry(entry)}
+                />
               )}
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Entry Details Modal */}
+      {selectedEntry && (
+        <Dialog open={!!selectedEntry} onOpenChange={(open) => !open && setSelectedEntry(null)}>
+          <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
+            <DialogHeader className="flex flex-row items-start justify-between border-b pb-3 pr-8">
+              <div>
+                <div className="flex items-center gap-2 mb-1">
+                  <span className="inline-flex rounded-full bg-[#0B3D2B] px-2.5 py-0.5 text-[11px] font-semibold text-white uppercase tracking-wide">
+                    {selectedEntry.entryType}
+                  </span>
+                  <span className="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                    {selectedEntry.status || "POSTED"}
+                  </span>
+                </div>
+                <DialogTitle className="text-xl font-bold font-mono">{selectedEntry.reference}</DialogTitle>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Recorded Date: {selectedEntry.date || "-"}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                className="bg-[#0B3D2B] hover:bg-[#0B3D2B]/90 text-white gap-1.5"
+                onClick={() => printEntryVoucher(selectedEntry, data?.company)}
+              >
+                <Printer className="h-4 w-4" />
+                Print Voucher
+              </Button>
+            </DialogHeader>
+
+            <div className="space-y-5 pt-2">
+              {/* Metadata Summary */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border bg-muted/30 p-4 text-sm">
+                <div>
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                    Account / Counterparty
+                  </div>
+                  <div className="font-semibold mt-0.5">{selectedEntry.party || "-"}</div>
+                </div>
+                <div>
+                  <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                    Total Amount
+                  </div>
+                  <div className="font-bold font-mono text-lg text-emerald-700 mt-0.5">
+                    {money(selectedEntry.amount)}
+                  </div>
+                </div>
+                {selectedEntry.paymentMethod && (
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                      Payment Method
+                    </div>
+                    <div className="font-medium mt-0.5">{selectedEntry.paymentMethod}</div>
+                  </div>
+                )}
+                {selectedEntry.taxAmount ? (
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                      Tax Amount
+                    </div>
+                    <div className="font-mono font-medium mt-0.5">{money(selectedEntry.taxAmount)}</div>
+                  </div>
+                ) : null}
+                {selectedEntry.description && (
+                  <div className="sm:col-span-2">
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
+                      Description / Notes
+                    </div>
+                    <div className="mt-0.5 text-foreground/90">{selectedEntry.description}</div>
+                  </div>
+                )}
+              </div>
+
+              {/* Line Items Table (if present) */}
+              {selectedEntry.lines && selectedEntry.lines.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                    Line Items / Breakdown
+                  </h4>
+                  <div className="rounded-lg border overflow-hidden">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Description / Account</TableHead>
+                          {selectedEntry.lines.some((l) => l.debit !== undefined || l.credit !== undefined) ? (
+                            <>
+                              <TableHead className="text-right">Debit</TableHead>
+                              <TableHead className="text-right">Credit</TableHead>
+                            </>
+                          ) : (
+                            <>
+                              <TableHead className="text-right">Qty</TableHead>
+                              <TableHead className="text-right">Unit Price</TableHead>
+                              <TableHead className="text-right">Amount</TableHead>
+                            </>
+                          )}
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {selectedEntry.lines.map((l, idx) => (
+                          <TableRow key={idx}>
+                            <TableCell className="font-medium">{l.description}</TableCell>
+                            {l.debit !== undefined || l.credit !== undefined ? (
+                              <>
+                                <TableCell className="text-right font-mono">
+                                  {Number(l.debit || 0) > 0 ? money(l.debit) : "-"}
+                                </TableCell>
+                                <TableCell className="text-right font-mono">
+                                  {Number(l.credit || 0) > 0 ? money(l.credit) : "-"}
+                                </TableCell>
+                              </>
+                            ) : (
+                              <>
+                                <TableCell className="text-right font-mono">{l.quantity ?? 1}</TableCell>
+                                <TableCell className="text-right font-mono">{money(l.unit_price ?? 0)}</TableCell>
+                                <TableCell className="text-right font-mono font-semibold">
+                                  {money(l.amount ?? Number(l.quantity || 1) * Number(l.unit_price || 0))}
+                                </TableCell>
+                              </>
+                            )}
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </div>
+              )}
+
+              {/* Double-Entry & Balance Sheet Impact */}
+              {selectedEntry.balanceSheetImpact && selectedEntry.balanceSheetImpact.length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-emerald-800">
+                    Double-Entry Accounting &amp; Balance Sheet Impact
+                  </h4>
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/40 overflow-hidden">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Account</TableHead>
+                          <TableHead>Financial Statement</TableHead>
+                          <TableHead>Posting</TableHead>
+                          <TableHead className="text-right">Amount</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {selectedEntry.balanceSheetImpact.map((imp, idx) => (
+                          <TableRow key={idx}>
+                            <TableCell className="font-semibold">{imp.account}</TableCell>
+                            <TableCell>
+                              <span className="text-xs px-2 py-0.5 rounded bg-background border font-medium">
+                                {imp.statement}
+                              </span>
+                            </TableCell>
+                            <TableCell>
+                              <span
+                                className={`text-xs font-semibold ${
+                                  imp.effect === "Debit" ? "text-emerald-700" : "text-blue-700"
+                                }`}
+                              >
+                                {imp.effect}
+                              </span>
+                            </TableCell>
+                            <TableCell className="text-right font-mono font-semibold">
+                              {money(imp.amount)}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t">
+                <Button variant="outline" onClick={() => setSelectedEntry(null)}>
+                  Close
+                </Button>
+                <Button
+                  className="bg-[#0B3D2B] hover:bg-[#0B3D2B]/90 text-white gap-1.5"
+                  onClick={() => printEntryVoucher(selectedEntry, data?.company)}
+                >
+                  <Printer className="h-4 w-4" />
+                  Print Entry Report
+                </Button>
+              </div>
             </div>
           </DialogContent>
         </Dialog>
@@ -812,21 +1024,48 @@ export function ProfitBooksReportsHub() {
   );
 }
 
-function RowPrintBtn({ onClick }: { onClick: () => void }) {
+function RowPrintBtn({
+  onClick,
+  onView,
+}: {
+  onClick: () => void;
+  onView?: () => void;
+}) {
   return (
-    <Button
-      size="icon"
-      variant="ghost"
-      className="h-7 w-7 no-print"
-      title="Print this entry"
-      onClick={onClick}
-    >
-      <Printer className="h-3.5 w-3.5" />
-    </Button>
+    <div className="flex items-center justify-end gap-1 no-print" onClick={(e) => e.stopPropagation()}>
+      {onView && (
+        <Button
+          size="icon"
+          variant="ghost"
+          className="h-7 w-7"
+          title="View entry details"
+          onClick={onView}
+        >
+          <Eye className="h-3.5 w-3.5" />
+        </Button>
+      )}
+      <Button
+        size="icon"
+        variant="ghost"
+        className="h-7 w-7"
+        title="Print this entry"
+        onClick={onClick}
+      >
+        <Printer className="h-3.5 w-3.5" />
+      </Button>
+    </div>
   );
 }
 
-function ReportViewerContent({ reportId, data }: { reportId: string; data: any }) {
+function ReportViewerContent({
+  reportId,
+  data,
+  onSelectEntry,
+}: {
+  reportId: string;
+  data: any;
+  onSelectEntry: (entry: PrintableEntry) => void;
+}) {
   const company = data?.company;
   const accounts = data?.accounts || [];
   const bankAccounts = data?.bankAccounts || [];
@@ -869,13 +1108,20 @@ function ReportViewerContent({ reportId, data }: { reportId: string; data: any }
               </TableRow>
             ) : (
               obEntries.map((entry) => (
-                <TableRow key={entry.id}>
+                <TableRow
+                  key={entry.id}
+                  className="cursor-pointer hover:bg-muted/50 transition-colors"
+                  onClick={() => onSelectEntry(entry)}
+                >
                   <TableCell className="font-mono text-xs">{entry.reference}</TableCell>
                   <TableCell className="font-medium">{entry.party}</TableCell>
                   <TableCell className="text-xs">{entry.date}</TableCell>
                   <TableCell className="text-right font-semibold">{money(entry.amount)}</TableCell>
                   <TableCell className="text-right no-print">
-                    <RowPrintBtn onClick={() => printEntryVoucher(entry, company)} />
+                    <RowPrintBtn
+                      onView={() => onSelectEntry(entry)}
+                      onClick={() => printEntryVoucher(entry, company)}
+                    />
                   </TableCell>
                 </TableRow>
               ))
