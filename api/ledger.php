@@ -160,9 +160,9 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         }
     } catch (Exception $e) {}
 
-    // Now process Sales Invoices
+    // Now process ALL non-cancelled Sales Invoices so every recorded sale appears in Trial Balance & P&L
     try {
-        $siSql = "SELECT id, total_amount, status, issue_date FROM sales_invoices WHERE company_id = ? AND status NOT IN ('DRAFT', 'CANCELLED')";
+        $siSql = "SELECT id, total_amount, status, issue_date FROM sales_invoices WHERE company_id = ? AND (status IS NULL OR UPPER(status) != 'CANCELLED')";
         $siParams = [$companyId];
         if ($hasDateFilter) {
             $siSql .= " AND issue_date >= ? AND issue_date <= ?";
@@ -186,11 +186,12 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         }
     } catch (Exception $e) {}
 
-    // 3. Business / AI Expenses (skip those already posted to journal_entries)
+    // 3. Business / AI / Manual Expenses (skip those already posted to journal_entries)
     try {
-        $expSql = "SELECT e.id, e.category, e.bank_account_id, a.name as bank_name, e.amount, e.date
+        $expSql = "SELECT e.id, e.category, e.bank_account_id, a.name as bank_name, ea.name as exp_acc_name, ea.type as exp_acc_type, e.amount, e.date
                    FROM expenses e
                    LEFT JOIN accounts a ON e.bank_account_id = a.id
+                   LEFT JOIN accounts ea ON e.category = ea.id
                    WHERE e.company_id = ?";
         $expParams = [$companyId];
         if ($hasDateFilter) {
@@ -204,10 +205,11 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             if (isset($journalRefs[(string)$exp['id']])) continue; // Already in journal_lines
             $amt = (float)($exp['amount'] ?? 0);
             if ($amt <= 0) continue;
-            $cat = ucfirst(trim($exp['category'] ?: 'General Expense'));
+            $cat = ucfirst(trim($exp['exp_acc_name'] ?: ($exp['category'] ?: 'General Expense')));
+            $accType = strtoupper($exp['exp_acc_type'] ?: 'EXPENSE');
             $bankName = $exp['bank_name'] ?: 'Cash / Bank';
             $bankId = $exp['bank_account_id'] ?: ('v-cash-' . md5($bankName));
-            $addBal('v-exp-' . md5($cat), $cat, 'EXPENSE', 'Operating Expense', $amt, 0);
+            $addBal('v-exp-' . md5($cat), $cat, $accType, $accType === 'ASSET' ? 'Fixed Asset' : 'Operating Expense', $amt, 0);
             $addBal($bankId, $bankName, 'ASSET', 'Cash', 0, $amt);
         }
     } catch (Exception $e) {}
@@ -235,8 +237,11 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             $bankId = $tx['bank_account_id'] ?: ('v-cash-' . md5($bankName));
             if ($tx['direction'] === 'inflow') {
                 $addBal($bankId, $bankName, 'ASSET', 'Cash', $amt, 0);
-                $type = (stripos($cat, 'sale') !== false || stripos($cat, 'income') !== false || stripos($cat, 'revenue') !== false) ? 'REVENUE' : 'EQUITY';
-                $addBal('v-cat-' . md5($cat), $cat, $type, '', 0, $amt);
+                // Classify as Equity/Liability only for explicit capital/owner/loan categories; all other business inflows go to Revenue (P&L)
+                $isEquity = (bool)preg_match('/\b(capital|equity|owner|investment|opening|funding)\b/i', $cat);
+                $isLoan   = (bool)preg_match('/\b(loan|borrowing|debt)\b/i', $cat);
+                $type = $isEquity ? 'EQUITY' : ($isLoan ? 'LIABILITY' : 'REVENUE');
+                $addBal('v-cat-' . md5($cat), $cat, $type, $type === 'REVENUE' ? 'Operating Revenue' : '', 0, $amt);
             } else {
                 $addBal('v-cat-' . md5($cat), $cat, 'EXPENSE', 'Operating Expense', $amt, 0);
                 $addBal($bankId, $bankName, 'ASSET', 'Cash', 0, $amt);
@@ -244,9 +249,9 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         }
     } catch (Exception $e) {}
 
-    // 5. ProfitBooks Modules (Stock Purchases, Purchase Orders, Vendor Payments, Simple Entries, Payroll)
+    // 5. ProfitBooks Modules (Stock Purchases, Purchase Orders, Vendor Payments, Simple Entries, Payroll, Reimbursements, Credit Notes)
     try {
-        $pbStmt = $pdo->prepare("SELECT id, type, data, created_at FROM pb_records WHERE company_id = ? AND type IN ('stock_purchase', 'purchase_order', 'vendor_payment', 'simple_entry', 'payroll_run')");
+        $pbStmt = $pdo->prepare("SELECT id, type, data, created_at FROM pb_records WHERE company_id = ? AND type IN ('stock_purchase', 'purchase_order', 'vendor_payment', 'simple_entry', 'payroll_run', 'reimbursement', 'credit_note')");
         $pbStmt->execute([$companyId]);
         $pbRows = $pbStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -314,6 +319,21 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
                 if ($amt <= 0) continue;
                 $addBal('v-payroll-exp', 'Payroll & Salaries Expense', 'EXPENSE', 'Operating Expense', $amt, 0);
                 $addBal('v-cash-pay', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt);
+            } elseif ($t === 'reimbursement') {
+                $amt = (float)($d['amount'] ?? 0);
+                if ($amt <= 0) continue;
+                $addBal('v-reimb-exp', 'Employee Reimbursements', 'EXPENSE', 'Operating Expense', $amt, 0);
+                $st = strtoupper($d['status'] ?? '');
+                if ($st === 'PAID') {
+                    $addBal('v-cash-reimb', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt);
+                } else {
+                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt);
+                }
+            } elseif ($t === 'credit_note') {
+                $amt = (float)($d['amount'] ?? $d['total_amount'] ?? 0);
+                if ($amt <= 0) continue;
+                $addBal('v-sales-ret', 'Sales Returns & Credit Notes', 'REVENUE', 'Contra Revenue', $amt, 0);
+                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt);
             }
         }
     } catch (Exception $e) {}

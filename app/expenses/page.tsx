@@ -30,7 +30,8 @@ import {
   Image as ImageIcon,
   ExternalLink,
   ShieldAlert,
-  Info
+  Info,
+  Plus
 } from "lucide-react";
 import { useState, useRef } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
@@ -52,6 +53,15 @@ export default function ExpensesPage() {
   const { addNotification } = useNotifications();
 
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [manualModalOpen, setManualModalOpen] = useState(false);
+  const [manualForm, setManualForm] = useState({
+    vendor: "",
+    date: new Date().toISOString().split("T")[0],
+    amount: "",
+    accountId: "",
+    bankAccountId: "",
+    description: "",
+  });
   const [isUploading, setIsUploading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [parsedData, setParsedData] = useState<any>(null);
@@ -67,15 +77,31 @@ export default function ExpensesPage() {
     .filter((a: any) => a.type === "ASSET")
     .map((a: any) => ({
       value: a.id,
+      name: a.name,
+      type: a.type,
       label: `${a.code ? a.code + ' - ' : ''}${a.name}`
     }));
 
-  const expenseAccounts = (accountsQuery.data || [])
+  const onlyExpenseAccounts = (accountsQuery.data || [])
     .filter((a: any) => a.type === "EXPENSE")
     .map((a: any) => ({
       value: a.id,
-      label: `${a.code ? a.code + ' - ' : ''}${a.name}`
+      name: a.name,
+      type: "EXPENSE",
+      label: `${a.code ? a.code + ' - ' : ''}${a.name} (Expense)`
     }));
+
+  const assetExpenseAccounts = (accountsQuery.data || [])
+    .filter((a: any) => a.type === "ASSET")
+    .map((a: any) => ({
+      value: a.id,
+      name: a.name,
+      type: "ASSET",
+      label: `${a.code ? a.code + ' - ' : ''}${a.name} (Asset)`
+    }));
+
+  // Combined list showing both Expenses and Assets
+  const expenseAccounts = [...onlyExpenseAccounts, ...assetExpenseAccounts];
   
   // Full details viewer state
   const [selectedExpense, setSelectedExpense] = useState<any>(null);
@@ -101,11 +127,23 @@ export default function ExpensesPage() {
       qc.invalidateQueries({ queryKey: ["expenses"] });
       qc.invalidateQueries({ queryKey: ["money-out"] });
       qc.invalidateQueries({ queryKey: ["transactions"] });
-      toast.success("Expense updated successfully!");
-      addNotification({ type: "success", title: "💸 Expense saved", body: "Receipt expense updated and recorded." });
+      qc.invalidateQueries({ queryKey: ["financial-statements"] });
+      qc.invalidateQueries({ queryKey: ["trial-balance"] });
+      qc.invalidateQueries({ queryKey: ["reports_data"] });
+      toast.success("Expense saved successfully!");
+      addNotification({ type: "success", title: "💸 Expense saved", body: "Business expense recorded and posted to ledger." });
       setUploadModalOpen(false);
+      setManualModalOpen(false);
       setSelectedExpense(null);
       setParsedData(null);
+      setManualForm({
+        vendor: "",
+        date: new Date().toISOString().split("T")[0],
+        amount: "",
+        accountId: "",
+        bankAccountId: "",
+        description: "",
+      });
     },
     onError: (err: any) => {
       toast.error(err.message || "Failed to save expense.");
@@ -120,6 +158,9 @@ export default function ExpensesPage() {
       qc.invalidateQueries({ queryKey: ["expenses"] });
       qc.invalidateQueries({ queryKey: ["money-out"] });
       qc.invalidateQueries({ queryKey: ["transactions"] });
+      qc.invalidateQueries({ queryKey: ["financial-statements"] });
+      qc.invalidateQueries({ queryKey: ["trial-balance"] });
+      qc.invalidateQueries({ queryKey: ["reports_data"] });
       toast.success("Expense deleted successfully");
       addNotification({ type: "info", title: "🗑️ Expense deleted", body: "Receipt expense removed from records." });
       setSelectedExpense(null);
@@ -344,16 +385,53 @@ export default function ExpensesPage() {
     });
   };
 
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = Number(manualForm.amount);
+    if (!manualForm.vendor.trim()) {
+      toast.error("Please enter a vendor or payee name.");
+      return;
+    }
+    if (!amt || amt <= 0) {
+      toast.error("Please enter an amount greater than zero.");
+      return;
+    }
+    const chosenAcc = expenseAccounts.find((a: any) => a.value === manualForm.accountId);
+    saveMutation.mutate({
+      vendor: manualForm.vendor.trim(),
+      amount: amt,
+      date: manualForm.date || new Date().toISOString().split("T")[0],
+      accountId: manualForm.accountId || expenseAccounts[0]?.value || "General Expense",
+      category: chosenAcc?.name || "General Expense",
+      bankAccountId: manualForm.bankAccountId || bankAccounts[0]?.value || undefined,
+      description: manualForm.description.trim() || `Manual expense: ${manualForm.vendor.trim()}`,
+    });
+  };
+
   return (
     <AppShell
-      title="Expenses (AI Powered)"
-      subtitle="Smart expense tracking with OCR, Voice, and Fraud Detection"
+      title="Business Expenses"
+      subtitle="Record expenses manually, by voice, or via AI receipt scan — posted directly to your Profit & Loss and Balance Sheet."
       actions={
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <Button
+            onClick={() => {
+              setManualForm((prev) => ({
+                ...prev,
+                date: prev.date || new Date().toISOString().split("T")[0],
+                accountId: prev.accountId || onlyExpenseAccounts[0]?.value || expenseAccounts[0]?.value || "",
+                bankAccountId: prev.bankAccountId || bankAccounts[0]?.value || "",
+              }));
+              setManualModalOpen(true);
+            }}
+            className="bg-[#0B3D2B] hover:bg-[#0B3D2B]/90 text-white shadow-sm gap-2"
+          >
+            <Plus className="h-4 w-4" /> Manual Expense
+          </Button>
           <Button onClick={handleVoiceEntry} variant="outline" className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 gap-2">
             <Mic className={`h-4 w-4 ${isRecording ? "animate-pulse text-red-500" : ""}`} /> Voice Entry
           </Button>
-          <Button onClick={() => setUploadModalOpen(true)} className="bg-emerald-600 hover:bg-emerald-700 shadow-sm gap-2 text-white">
+          <Button onClick={() => setUploadModalOpen(true)} variant="outline" className="border-emerald-600 text-emerald-700 hover:bg-emerald-50 gap-2">
             <Sparkles className="h-4 w-4" /> Smart Upload
           </Button>
         </div>
@@ -556,12 +634,35 @@ export default function ExpensesPage() {
                       />
                     </div>
                     <div>
-                      <Label className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Category</Label>
-                      <Input
-                        className="mt-1 bg-white"
-                        value={selectedExpense.category}
-                        onChange={(e) => setSelectedExpense({ ...selectedExpense, category: e.target.value })}
-                      />
+                      <Label className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Expense / Asset Account</Label>
+                      <select
+                        className="mt-1 flex h-10 w-full rounded-md border border-input bg-white px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        value={selectedExpense.accountId || selectedExpense.category || ""}
+                        onChange={(e) => {
+                          const acc = expenseAccounts.find((a: any) => a.value === e.target.value);
+                          setSelectedExpense({
+                            ...selectedExpense,
+                            accountId: e.target.value,
+                            category: acc?.name || e.target.value,
+                          });
+                        }}
+                      >
+                        <option value="">Select expense or asset account...</option>
+                        {onlyExpenseAccounts.length > 0 && (
+                          <optgroup label="Expense Accounts">
+                            {onlyExpenseAccounts.map((a: any) => (
+                              <option key={a.value} value={a.value}>{a.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {assetExpenseAccounts.length > 0 && (
+                          <optgroup label="Asset Accounts">
+                            {assetExpenseAccounts.map((a: any) => (
+                              <option key={a.value} value={a.value}>{a.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
                     </div>
                     <div className="col-span-2">
                       <Label className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Description & Item Notes</Label>
@@ -776,16 +877,27 @@ export default function ExpensesPage() {
                     </div>
 
                     <div className="space-y-1.5">
-                      <Label className="text-gray-700 font-medium">Expense Account</Label>
+                      <Label className="text-gray-700 font-medium">Expense / Asset Account</Label>
                       <select 
                         className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                         value={parsedData.accountId || ""}
                         onChange={(e) => setParsedData({ ...parsedData, accountId: e.target.value })}
                       >
-                        <option value="">Select an expense account...</option>
-                        {expenseAccounts.map((a: any) => (
-                          <option key={a.value} value={a.value}>{a.label}</option>
-                        ))}
+                        <option value="">Select an expense or asset account...</option>
+                        {onlyExpenseAccounts.length > 0 && (
+                          <optgroup label="Expense Accounts">
+                            {onlyExpenseAccounts.map((a: any) => (
+                              <option key={a.value} value={a.value}>{a.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {assetExpenseAccounts.length > 0 && (
+                          <optgroup label="Asset Accounts">
+                            {assetExpenseAccounts.map((a: any) => (
+                              <option key={a.value} value={a.value}>{a.label}</option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                     </div>
 
@@ -822,6 +934,116 @@ export default function ExpensesPage() {
                 </div>
               )}
             </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* Manual Business Expense Entry Modal */}
+        <Dialog open={manualModalOpen} onOpenChange={setManualModalOpen}>
+          <DialogContent className="sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle className="font-display text-xl">Record Manual Expense</DialogTitle>
+              <DialogDescription>
+                Enter an operating expense or asset purchase manually. It posts immediately to your Ledger, Profit &amp; Loss, and Balance Sheet.
+              </DialogDescription>
+            </DialogHeader>
+            <form onSubmit={handleManualSubmit} className="space-y-4 pt-2">
+              <div className="space-y-1.5">
+                <Label>Vendor / Payee *</Label>
+                <Input
+                  placeholder="e.g. PHCN, MTN, Office Depot, Equipment Supplier"
+                  value={manualForm.vendor}
+                  onChange={(e) => setManualForm({ ...manualForm, vendor: e.target.value })}
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label>Date *</Label>
+                  <Input
+                    type="date"
+                    value={manualForm.date}
+                    onChange={(e) => setManualForm({ ...manualForm, date: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>Amount (₦) *</Label>
+                  <Input
+                    type="number"
+                    min="0.01"
+                    step="any"
+                    placeholder="0.00"
+                    value={manualForm.amount}
+                    onChange={(e) => setManualForm({ ...manualForm, amount: e.target.value })}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>Expense / Asset Account *</Label>
+                <select
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  value={manualForm.accountId}
+                  onChange={(e) => setManualForm({ ...manualForm, accountId: e.target.value })}
+                  required
+                >
+                  <option value="">Select expense or asset account...</option>
+                  {onlyExpenseAccounts.length > 0 && (
+                    <optgroup label="Expense Accounts (→ Profit & Loss)">
+                      {onlyExpenseAccounts.map((a: any) => (
+                        <option key={a.value} value={a.value}>{a.label}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {assetExpenseAccounts.length > 0 && (
+                    <optgroup label="Asset Accounts (→ Balance Sheet)">
+                      {assetExpenseAccounts.map((a: any) => (
+                        <option key={a.value} value={a.value}>{a.label}</option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>Paid From (Cash / Bank Account)</Label>
+                <select
+                  className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  value={manualForm.bankAccountId}
+                  onChange={(e) => setManualForm({ ...manualForm, bankAccountId: e.target.value })}
+                >
+                  <option value="">Default Cash / Bank</option>
+                  {bankAccounts.map((b: any) => (
+                    <option key={b.value} value={b.value}>{b.label}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label>Description / Notes</Label>
+                <Textarea
+                  rows={2}
+                  placeholder="Optional details about this expense or purchase..."
+                  value={manualForm.description}
+                  onChange={(e) => setManualForm({ ...manualForm, description: e.target.value })}
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t">
+                <Button type="button" variant="outline" onClick={() => setManualModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={saveMutation.isPending}
+                  className="bg-[#0B3D2B] hover:bg-[#0B3D2B]/90 text-white min-w-32"
+                >
+                  {saveMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save Expense"}
+                </Button>
+              </div>
+            </form>
           </DialogContent>
         </Dialog>
       </div>

@@ -29,6 +29,13 @@ export default function IncomeStatementPage() {
   const expenses = incStmt?.details?.filter((d: any) => d.type === 'EXPENSE' && !(d.subType || '').includes('Cost of Goods')) || [];
   const cogs = incStmt?.details?.filter((d: any) => d.type === 'EXPENSE' && (d.subType || '').includes('Cost of Goods')) || [];
 
+  const totalRevenue = Number(incStmt?.revenue || 0);
+  const totalExpenses = Number(incStmt?.cogs || 0) + Number(incStmt?.expenses || 0);
+  const netProfit = Number(incStmt?.netProfit ?? (totalRevenue - totalExpenses));
+  const isProfit = netProfit >= 0;
+  const netLoss = isProfit ? 0 : Math.abs(netProfit);
+  const tAccountTotal = Math.max(totalRevenue, totalExpenses);
+
   return (
     <AppShell 
       title="Profit and Loss (Income Statement)" 
@@ -77,13 +84,43 @@ export default function IncomeStatementPage() {
         </CardContent>
       </Card>
 
+      {/* Summary Strip */}
+      {!isLoading && incStmt && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-4">
+          <Card className="border-border shadow-sm">
+            <CardContent className="p-4">
+              <div className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Total Revenue</div>
+              <div className="text-2xl font-bold font-mono text-emerald-700 mt-1">{formatMoney(totalRevenue, "NGN")}</div>
+            </CardContent>
+          </Card>
+          <Card className="border-border shadow-sm">
+            <CardContent className="p-4">
+              <div className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Total Expenses &amp; COGS</div>
+              <div className="text-2xl font-bold font-mono text-rose-700 mt-1">{formatMoney(totalExpenses, "NGN")}</div>
+            </CardContent>
+          </Card>
+          <Card className={`border shadow-sm ${isProfit ? "bg-emerald-50/50 border-emerald-200" : "bg-rose-50/50 border-rose-200"}`}>
+            <CardContent className="p-4">
+              <div className={`text-xs font-semibold uppercase tracking-wider ${isProfit ? "text-emerald-800" : "text-rose-800"}`}>
+                {isProfit ? "Net Profit" : "Net Loss"}
+              </div>
+              <div className={`text-2xl font-bold font-mono mt-1 ${isProfit ? "text-emerald-700" : "text-rose-700"}`}>
+                {formatMoney(isProfit ? netProfit : netLoss, "NGN")}
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
       <Card className="shadow-sm border-border w-full mt-6">
         <CardHeader className="flex flex-row items-center justify-between border-b pb-4">
           <div>
             <CardTitle className="text-xl font-display">
               Profit and Loss ({layout === "horizontal" ? "Horizontal T-Format" : "Vertical Format"})
             </CardTitle>
-            <p className="text-xs text-muted-foreground mt-1">Net Profit = Revenue - Cost of Goods Sold - Operating Expenses</p>
+            <p className="text-xs text-muted-foreground mt-1">
+              Net Profit / Loss = Total Revenue − (Cost of Goods Sold + Operating Expenses)
+            </p>
           </div>
           <div className="text-sm text-muted-foreground font-medium">
             {startDate || endDate 
@@ -110,86 +147,108 @@ export default function IncomeStatementPage() {
           ) : layout === "horizontal" ? (
             /* Horizontal (T-Format) Layout */
             <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x border-b">
-              {/* Left Column: Expenses & Cost of Goods */}
-              <div className="p-4 space-y-4">
-                <div className="bg-primary/5 p-2 rounded font-bold text-lg text-primary flex justify-between items-center">
-                  <span>Expenses &amp; COGS</span>
-                  <span className="text-sm font-normal text-muted-foreground">Debit balances</span>
-                </div>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Expense Account</TableHead>
-                      <TableHead className="text-right">Amount (₦)</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {cogs.map((item: any, i: number) => (
-                      <TableRow key={`cogs-h-${i}`}>
-                        <TableCell className="text-sm">{item.name} <span className="text-xs text-muted-foreground">(COGS)</span></TableCell>
-                        <TableCell className="text-right numeric">{formatMoney(item.balance, "NGN")}</TableCell>
-                      </TableRow>
-                    ))}
-                    {expenses.map((item: any, i: number) => (
-                      <TableRow key={`exp-h-${i}`}>
-                        <TableCell className="text-sm">{item.name}</TableCell>
-                        <TableCell className="text-right numeric">{formatMoney(item.balance, "NGN")}</TableCell>
-                      </TableRow>
-                    ))}
-                    {cogs.length === 0 && expenses.length === 0 && (
+              {/* Left Column: Dr. Expenses, COGS & Net Profit */}
+              <div className="p-4 flex flex-col justify-between space-y-4">
+                <div className="space-y-4">
+                  <div className="bg-primary/5 p-2 rounded font-bold text-lg text-primary flex justify-between items-center">
+                    <span>Dr. Expenses &amp; COGS</span>
+                    <span className="text-sm font-normal text-muted-foreground">Debit side</span>
+                  </div>
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={2} className="text-muted-foreground text-center py-4">No expenses recorded</TableCell>
+                        <TableHead>Expense Account</TableHead>
+                        <TableHead className="text-right">Amount (₦)</TableHead>
                       </TableRow>
-                    )}
-                    <TableRow className="bg-muted/40 font-bold border-t">
-                      <TableCell>Total Expenses</TableCell>
-                      <TableCell className="text-right numeric text-red-600">
-                        {formatMoney((incStmt.cogs || 0) + (incStmt.expenses || 0), "NGN")}
-                      </TableCell>
-                    </TableRow>
-                    <TableRow className="bg-emerald-50/50 font-bold">
-                      <TableCell className="text-emerald-800">Net Profit (Balance Carried Down)</TableCell>
-                      <TableCell className="text-right numeric text-emerald-700">
-                        {formatMoney(incStmt.netProfit, "NGN")}
-                      </TableCell>
-                    </TableRow>
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {cogs.map((item: any, i: number) => (
+                        <TableRow key={`cogs-h-${i}`}>
+                          <TableCell className="text-sm">{item.name} <span className="text-xs text-muted-foreground">(COGS)</span></TableCell>
+                          <TableCell className="text-right numeric">{formatMoney(item.balance, "NGN")}</TableCell>
+                        </TableRow>
+                      ))}
+                      {expenses.map((item: any, i: number) => (
+                        <TableRow key={`exp-h-${i}`}>
+                          <TableCell className="text-sm">{item.name}</TableCell>
+                          <TableCell className="text-right numeric">{formatMoney(item.balance, "NGN")}</TableCell>
+                        </TableRow>
+                      ))}
+                      {cogs.length === 0 && expenses.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={2} className="text-muted-foreground text-center py-4">No expenses recorded</TableCell>
+                        </TableRow>
+                      )}
+                      <TableRow className="bg-muted/30 font-semibold border-t">
+                        <TableCell>Subtotal — Total Expenses</TableCell>
+                        <TableCell className="text-right numeric text-rose-700">
+                          {formatMoney(totalExpenses, "NGN")}
+                        </TableCell>
+                      </TableRow>
+                      {isProfit && netProfit > 0 && (
+                        <TableRow className="bg-emerald-50/70 font-bold">
+                          <TableCell className="text-emerald-800">Net Profit (Transferred to Balance Sheet)</TableCell>
+                          <TableCell className="text-right numeric text-emerald-700">
+                            {formatMoney(netProfit, "NGN")}
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+                <div className="flex justify-between items-center rounded bg-muted/60 px-3 py-2.5 font-bold border-t-2 border-b-4 border-double border-foreground/30">
+                  <span>Total (Dr.)</span>
+                  <span className="font-mono text-base">{formatMoney(tAccountTotal, "NGN")}</span>
+                </div>
               </div>
 
-              {/* Right Column: Revenues & Income */}
-              <div className="p-4 space-y-4">
-                <div className="bg-primary/5 p-2 rounded font-bold text-lg text-primary flex justify-between items-center">
-                  <span>Revenues &amp; Incomes</span>
-                  <span className="text-sm font-normal text-muted-foreground">Credit balances</span>
-                </div>
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Revenue Account</TableHead>
-                      <TableHead className="text-right">Amount (₦)</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {revenues.map((item: any, i: number) => (
-                      <TableRow key={`rev-h-${i}`}>
-                        <TableCell className="text-sm">{item.name}</TableCell>
-                        <TableCell className="text-right numeric">{formatMoney(item.balance, "NGN")}</TableCell>
-                      </TableRow>
-                    ))}
-                    {revenues.length === 0 && (
+              {/* Right Column: Cr. Revenues, Income & Net Loss */}
+              <div className="p-4 flex flex-col justify-between space-y-4">
+                <div className="space-y-4">
+                  <div className="bg-primary/5 p-2 rounded font-bold text-lg text-primary flex justify-between items-center">
+                    <span>Cr. Revenues &amp; Loss</span>
+                    <span className="text-sm font-normal text-muted-foreground">Credit side</span>
+                  </div>
+                  <Table>
+                    <TableHeader>
                       <TableRow>
-                        <TableCell colSpan={2} className="text-muted-foreground text-center py-4">No revenues recorded</TableCell>
+                        <TableHead>Revenue / Income Account</TableHead>
+                        <TableHead className="text-right">Amount (₦)</TableHead>
                       </TableRow>
-                    )}
-                    <TableRow className="bg-muted/40 font-bold border-t">
-                      <TableCell>Total Revenue</TableCell>
-                      <TableCell className="text-right numeric text-emerald-700">
-                        {formatMoney(incStmt.revenue, "NGN")}
-                      </TableCell>
-                    </TableRow>
-                  </TableBody>
-                </Table>
+                    </TableHeader>
+                    <TableBody>
+                      {revenues.map((item: any, i: number) => (
+                        <TableRow key={`rev-h-${i}`}>
+                          <TableCell className="text-sm">{item.name}</TableCell>
+                          <TableCell className="text-right numeric">{formatMoney(item.balance, "NGN")}</TableCell>
+                        </TableRow>
+                      ))}
+                      {revenues.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={2} className="text-muted-foreground text-center py-4">No revenues recorded</TableCell>
+                        </TableRow>
+                      )}
+                      <TableRow className="bg-muted/30 font-semibold border-t">
+                        <TableCell>Subtotal — Total Revenue</TableCell>
+                        <TableCell className="text-right numeric text-emerald-700">
+                          {formatMoney(totalRevenue, "NGN")}
+                        </TableCell>
+                      </TableRow>
+                      {!isProfit && netLoss > 0 && (
+                        <TableRow className="bg-rose-50/70 font-bold">
+                          <TableCell className="text-rose-800">Net Loss (Transferred to Balance Sheet)</TableCell>
+                          <TableCell className="text-right numeric text-rose-700">
+                            {formatMoney(netLoss, "NGN")}
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+                <div className="flex justify-between items-center rounded bg-muted/60 px-3 py-2.5 font-bold border-t-2 border-b-4 border-double border-foreground/30">
+                  <span>Total (Cr.)</span>
+                  <span className="font-mono text-base">{formatMoney(tAccountTotal, "NGN")}</span>
+                </div>
               </div>
             </div>
           ) : (
@@ -266,11 +325,11 @@ export default function IncomeStatementPage() {
                   <TableCell className="text-right font-bold numeric">{formatMoney(incStmt.expenses, "NGN")}</TableCell>
                 </TableRow>
 
-                {/* Net Income */}
-                <TableRow className="bg-primary/10 font-bold border-t-2">
-                  <TableCell className="text-lg">Net Profit</TableCell>
-                  <TableCell className={`text-right font-bold text-lg numeric ${incStmt.netProfit >= 0 ? 'text-primary' : 'text-destructive'}`}>
-                    {formatMoney(incStmt.netProfit, "NGN")}
+                {/* Net Income / Loss */}
+                <TableRow className={`font-bold border-t-2 ${isProfit ? "bg-emerald-50/60" : "bg-rose-50/60"}`}>
+                  <TableCell className="text-lg">{isProfit ? "Net Profit" : "Net Loss"}</TableCell>
+                  <TableCell className={`text-right font-bold text-lg numeric ${isProfit ? "text-emerald-700" : "text-rose-700"}`}>
+                    {formatMoney(isProfit ? netProfit : netLoss, "NGN")}
                   </TableCell>
                 </TableRow>
               </TableBody>
