@@ -703,7 +703,21 @@ switch ($action) {
 
         foreach ($accountMap as $b) {
             $type = strtoupper($b['type'] ?? '');
-            $item = ['id' => $b['id'], 'name' => $b['name'], 'type' => $type, 'subType' => $b['sub_type']];
+            $entries = $b['entries'] ?? [];
+            usort($entries, function($a, $c) {
+                return strcmp($c['date'] ?? '', $a['date'] ?? '');
+            });
+            $item = [
+                'id'          => $b['id'],
+                'code'        => $b['code'] ?? '',
+                'name'        => $b['name'],
+                'type'        => $type,
+                'subType'     => $b['sub_type'] ?? '',
+                'grossDebit'  => round((float)$b['debit'], 2),
+                'grossCredit' => round((float)$b['credit'], 2),
+                'entryCount'  => count($entries),
+                'entries'     => $entries,
+            ];
 
             if ($type === 'REVENUE') {
                 $val = round((float)$b['credit'] - (float)$b['debit'], 2);
