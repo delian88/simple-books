@@ -17,22 +17,39 @@ $action = $_GET['action'] ?? '';
  */
 function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = null) {
     $accountMap = [];
-    $addBal = function($id, $name, $type, $subType, $debit, $credit) use (&$accountMap) {
+    $accountCodes = [];
+    $addBal = function($id, $name, $type, $subType, $debit, $credit, $detail = null, $code = '') use (&$accountMap, &$accountCodes) {
         $name = trim((string)$name);
         if ($name === '') return;
         $k = strtolower($name);
         if (!isset($accountMap[$k])) {
             $accountMap[$k] = [
                 'id'       => $id,
+                'code'     => $code ?: ($accountCodes[$k] ?? ''),
                 'name'     => $name,
                 'type'     => strtoupper($type ?: 'ASSET'),
                 'sub_type' => $subType ?: '',
                 'debit'    => 0.0,
                 'credit'   => 0.0,
+                'entries'  => [],
+            ];
+        } elseif ($code && empty($accountMap[$k]['code'])) {
+            $accountMap[$k]['code'] = $code;
+        }
+        $dr = (float)$debit;
+        $cr = (float)$credit;
+        $accountMap[$k]['debit']  += $dr;
+        $accountMap[$k]['credit'] += $cr;
+        if ($detail !== null && ($dr > 0.001 || $cr > 0.001)) {
+            $accountMap[$k]['entries'][] = [
+                'date'        => substr((string)($detail['date'] ?? ''), 0, 10),
+                'source'      => (string)($detail['source'] ?? 'Entry'),
+                'reference'   => (string)($detail['reference'] ?? ''),
+                'description' => (string)($detail['description'] ?? ''),
+                'debit'       => round($dr, 2),
+                'credit'      => round($cr, 2),
             ];
         }
-        $accountMap[$k]['debit']  += (float)$debit;
-        $accountMap[$k]['credit'] += (float)$credit;
     };
 
     $hasDateFilter = ($start !== null && $start !== '' && $start !== '1970-01-01') || ($end !== null && $end !== '' && $end !== '2099-12-31');
@@ -43,21 +60,29 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
     $openingNetDiff = 0.0; // debit - credit
     $knownBankNames = [];
     try {
-        $accStmt = $pdo->prepare("SELECT id, name, type, sub_type, opening_balance FROM accounts WHERE company_id = ? AND (is_archived = 0 OR is_archived IS NULL)");
+        $accStmt = $pdo->prepare("SELECT id, code, name, type, sub_type, opening_balance, created_at FROM accounts WHERE company_id = ? AND (is_archived = 0 OR is_archived IS NULL)");
         $accStmt->execute([$companyId]);
         foreach ($accStmt->fetchAll(PDO::FETCH_ASSOC) as $acc) {
-            $knownBankNames[strtolower(trim($acc['name']))] = true;
+            $lk = strtolower(trim($acc['name']));
+            $knownBankNames[$lk] = true;
+            if (!empty($acc['code'])) $accountCodes[$lk] = $acc['code'];
             $ob = (float)($acc['opening_balance'] ?? 0);
             if (abs($ob) < 0.001) continue;
             $t = strtoupper($acc['type'] ?? 'ASSET');
             $isDebitNormal = in_array($t, ['ASSET', 'EXPENSE'], true);
+            $obDetail = [
+                'date'        => $acc['created_at'] ?? date('Y-m-d'),
+                'source'      => 'Opening Balance',
+                'reference'   => $acc['code'] ? ('OB-' . $acc['code']) : 'OPENING',
+                'description' => 'Opening balance for ' . $acc['name'],
+            ];
             if (($isDebitNormal && $ob > 0) || (!$isDebitNormal && $ob < 0)) {
                 $amt = abs($ob);
-                $addBal($acc['id'], $acc['name'], $t, $acc['sub_type'], $amt, 0);
+                $addBal($acc['id'], $acc['name'], $t, $acc['sub_type'], $amt, 0, $obDetail, $acc['code'] ?? '');
                 $openingNetDiff += $amt;
             } else {
                 $amt = abs($ob);
-                $addBal($acc['id'], $acc['name'], $t, $acc['sub_type'], 0, $amt);
+                $addBal($acc['id'], $acc['name'], $t, $acc['sub_type'], 0, $amt, $obDetail, $acc['code'] ?? '');
                 $openingNetDiff -= $amt;
             }
         }
@@ -65,14 +90,19 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
 
     // Also include bank_account opening balances from pb_records if not already in accounts
     try {
-        $baStmt = $pdo->prepare("SELECT id, data FROM pb_records WHERE company_id = ? AND type = 'bank_account'");
+        $baStmt = $pdo->prepare("SELECT id, data, created_at FROM pb_records WHERE company_id = ? AND type = 'bank_account'");
         $baStmt->execute([$companyId]);
         foreach ($baStmt->fetchAll(PDO::FETCH_ASSOC) as $bar) {
             $d = json_decode($bar['data'] ?? '{}', true) ?: [];
             $ob = (float)($d['opening_balance'] ?? 0);
             $bName = trim($d['bank_name'] ?? $d['name'] ?? '');
             if ($ob > 0 && $bName !== '' && !isset($knownBankNames[strtolower($bName)])) {
-                $addBal('v-ba-' . $bar['id'], $bName, 'ASSET', 'Cash', $ob, 0);
+                $addBal('v-ba-' . $bar['id'], $bName, 'ASSET', 'Cash', $ob, 0, [
+                    'date'        => $bar['created_at'] ?? date('Y-m-d'),
+                    'source'      => 'Opening Balance',
+                    'reference'   => $d['account_number'] ?? 'BANK-OB',
+                    'description' => 'Opening bank balance',
+                ]);
                 $openingNetDiff += $ob;
                 $knownBankNames[strtolower($bName)] = true;
             }
@@ -81,17 +111,23 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
 
     // Auto-balance opening balances with Opening Balance Equity
     if (abs($openingNetDiff) >= 0.01) {
+        $obeDetail = [
+            'date'        => date('Y-m-d'),
+            'source'      => 'Opening Balance',
+            'reference'   => 'OB-EQUITY',
+            'description' => 'Auto-balancing offset for account opening balances',
+        ];
         if ($openingNetDiff > 0) {
-            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', 'Opening Equity', 0, $openingNetDiff);
+            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', 'Opening Equity', 0, $openingNetDiff, $obeDetail);
         } else {
-            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', 'Opening Equity', abs($openingNetDiff), 0);
+            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', 'Opening Equity', abs($openingNetDiff), 0, $obeDetail);
         }
     }
 
-    // 1. Posted Journal Entries & Lines (includes General Journal, Simple Accounting Entries, and AI Expense JEs)
+    // 1. Posted Journal Entries & Lines (includes General Journal, Simple Accounting Entries, and AI/Manual Expense JEs)
     $journalRefs = [];
     try {
-        $jeSql = "SELECT l.account_id as id, SUM(l.debit) as debit, SUM(l.credit) as credit, a.name, a.type, a.sub_type
+        $jeSql = "SELECT l.account_id as id, l.debit, l.credit, a.code, a.name, a.type, a.sub_type, e.date, e.reference, e.description
                   FROM journal_lines l
                   JOIN journal_entries e ON l.journal_entry_id = e.id
                   JOIN accounts a ON l.account_id = a.id
@@ -102,11 +138,16 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             $jeParams[] = $sDate . ' 00:00:00';
             $jeParams[] = $eDate . ' 23:59:59';
         }
-        $jeSql .= " GROUP BY l.account_id, a.name, a.type, a.sub_type";
+        $jeSql .= " ORDER BY e.date DESC";
         $bals = $pdo->prepare($jeSql);
         $bals->execute($jeParams);
         foreach ($bals->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $addBal($r['id'], $r['name'], $r['type'], $r['sub_type'], $r['debit'], $r['credit']);
+            $addBal($r['id'], $r['name'], $r['type'], $r['sub_type'], $r['debit'], $r['credit'], [
+                'date'        => $r['date'],
+                'source'      => 'Journal Entry',
+                'reference'   => $r['reference'] ?: 'JV',
+                'description' => $r['description'] ?: 'Posted journal entry',
+            ], $r['code'] ?? '');
         }
 
         // Collect journal entry references to prevent double-counting expenses that already posted a JE
@@ -118,7 +159,6 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
     } catch (Exception $e) {}
 
     // 2. Sales Invoices + Customer Payments / Receipts
-    // First collect all receipt/payment settlements so we know which invoices have explicit payment records
     $paidInvoiceIds = [];
     $seenPaymentRefs = [];
     try {
@@ -132,18 +172,27 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             if ($amt <= 0) continue;
             $method = !empty($d['payment_method']) ? ucwords(str_replace('_', ' ', strtolower($d['payment_method']))) : 'Cash / Bank';
             $cashName = (stripos($method, 'cash') !== false) ? 'Cash on Hand' : 'Bank Account (' . $method . ')';
-            $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', $amt, 0);
-            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt);
+            $rcDetail = [
+                'date'        => $dt,
+                'source'      => 'Customer Receipt',
+                'reference'   => $d['number'] ?? ('RCP-' . substr($rcr['id'], 0, 6)),
+                'description' => ($d['customer_name'] ?? 'Customer') . (!empty($d['notes']) ? ' - ' . $d['notes'] : ''),
+            ];
+            $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', $amt, 0, $rcDetail);
+            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $rcDetail);
             if (!empty($d['invoice_id'])) $paidInvoiceIds[$d['invoice_id']] = true;
             if (!empty($d['number'])) $seenPaymentRefs[$d['number']] = true;
         }
     } catch (Exception $e) {}
 
     try {
-        $cpSql = "SELECT id, amount, date, reference, payment_method FROM customer_payments WHERE company_id = ?";
+        $cpSql = "SELECT cp.id, cp.amount, cp.date, cp.reference, cp.payment_method, cp.notes, c.name as customer_name
+                  FROM customer_payments cp
+                  LEFT JOIN customers c ON c.id = cp.customer_id
+                  WHERE cp.company_id = ?";
         $cpParams = [$companyId];
         if ($hasDateFilter) {
-            $cpSql .= " AND date >= ? AND date <= ?";
+            $cpSql .= " AND cp.date >= ? AND cp.date <= ?";
             $cpParams[] = $sDate;
             $cpParams[] = $eDate;
         }
@@ -155,17 +204,26 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             if ($amt <= 0) continue;
             $method = !empty($cp['payment_method']) ? ucwords(str_replace('_', ' ', strtolower($cp['payment_method']))) : 'Cash / Bank';
             $cashName = (stripos($method, 'cash') !== false) ? 'Cash on Hand' : 'Bank Account (' . $method . ')';
-            $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', $amt, 0);
-            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt);
+            $cpDetail = [
+                'date'        => $cp['date'],
+                'source'      => 'Customer Payment',
+                'reference'   => $cp['reference'] ?: 'PAY',
+                'description' => ($cp['customer_name'] ?: 'Customer') . ($cp['notes'] ? ' - ' . $cp['notes'] : ''),
+            ];
+            $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', $amt, 0, $cpDetail);
+            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $cpDetail);
         }
     } catch (Exception $e) {}
 
     // Now process ALL non-cancelled Sales Invoices so every recorded sale appears in Trial Balance & P&L
     try {
-        $siSql = "SELECT id, total_amount, status, issue_date FROM sales_invoices WHERE company_id = ? AND (status IS NULL OR UPPER(status) != 'CANCELLED')";
+        $siSql = "SELECT i.id, i.invoice_number, i.total_amount, i.status, i.issue_date, c.name as customer_name
+                  FROM sales_invoices i
+                  LEFT JOIN customers c ON c.id = i.customer_id
+                  WHERE i.company_id = ? AND (i.status IS NULL OR UPPER(i.status) != 'CANCELLED')";
         $siParams = [$companyId];
         if ($hasDateFilter) {
-            $siSql .= " AND issue_date >= ? AND issue_date <= ?";
+            $siSql .= " AND i.issue_date >= ? AND i.issue_date <= ?";
             $siParams[] = $sDate;
             $siParams[] = $eDate;
         }
@@ -174,21 +232,32 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         foreach ($siStmt->fetchAll(PDO::FETCH_ASSOC) as $inv) {
             $amt = (float)($inv['total_amount'] ?? 0);
             if ($amt <= 0) continue;
-            // Record sale: Debit Accounts Receivable, Credit Sales Revenue
-            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', $amt, 0);
-            $addBal('v-sales', 'Sales Revenue', 'REVENUE', 'Operating Revenue', 0, $amt);
+            $invDetail = [
+                'date'        => $inv['issue_date'],
+                'source'      => 'Sales Invoice',
+                'reference'   => $inv['invoice_number'] ?: ('INV-' . substr($inv['id'], 0, 6)),
+                'description' => ($inv['customer_name'] ?: 'Customer') . ' (' . ($inv['status'] ?: 'ISSUED') . ')',
+            ];
+            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', $amt, 0, $invDetail);
+            $addBal('v-sales', 'Sales Revenue', 'REVENUE', 'Operating Revenue', 0, $amt, $invDetail);
 
             // If marked PAID directly without a separate receipt row, settle AR -> Cash / Bank on Balance Sheet
             if (strtoupper($inv['status'] ?? '') === 'PAID' && !isset($paidInvoiceIds[$inv['id']])) {
-                $addBal('v-cash-sales', 'Cash / Bank', 'ASSET', 'Cash', $amt, 0);
-                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt);
+                $paidDetail = [
+                    'date'        => $inv['issue_date'],
+                    'source'      => 'Invoice Payment',
+                    'reference'   => $inv['invoice_number'] ?: ('INV-' . substr($inv['id'], 0, 6)),
+                    'description' => 'Paid invoice settlement — ' . ($inv['customer_name'] ?: 'Customer'),
+                ];
+                $addBal('v-cash-sales', 'Cash / Bank', 'ASSET', 'Cash', $amt, 0, $paidDetail);
+                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $paidDetail);
             }
         }
     } catch (Exception $e) {}
 
     // 3. Business / AI / Manual Expenses (skip those already posted to journal_entries)
     try {
-        $expSql = "SELECT e.id, e.category, e.bank_account_id, a.name as bank_name, ea.name as exp_acc_name, ea.type as exp_acc_type, e.amount, e.date
+        $expSql = "SELECT e.id, e.vendor, e.description, e.category, e.bank_account_id, a.name as bank_name, ea.name as exp_acc_name, ea.type as exp_acc_type, e.amount, e.date
                    FROM expenses e
                    LEFT JOIN accounts a ON e.bank_account_id = a.id
                    LEFT JOIN accounts ea ON e.category = ea.id
@@ -209,14 +278,20 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             $accType = strtoupper($exp['exp_acc_type'] ?: 'EXPENSE');
             $bankName = $exp['bank_name'] ?: 'Cash / Bank';
             $bankId = $exp['bank_account_id'] ?: ('v-cash-' . md5($bankName));
-            $addBal('v-exp-' . md5($cat), $cat, $accType, $accType === 'ASSET' ? 'Fixed Asset' : 'Operating Expense', $amt, 0);
-            $addBal($bankId, $bankName, 'ASSET', 'Cash', 0, $amt);
+            $expDetail = [
+                'date'        => $exp['date'],
+                'source'      => 'Business Expense',
+                'reference'   => 'EXP-' . strtoupper(substr($exp['id'], 0, 6)),
+                'description' => trim(($exp['vendor'] ?: '') . ($exp['description'] ? ' - ' . $exp['description'] : '')) ?: $cat,
+            ];
+            $addBal('v-exp-' . md5($cat), $cat, $accType, $accType === 'ASSET' ? 'Fixed Asset' : 'Operating Expense', $amt, 0, $expDetail);
+            $addBal($bankId, $bankName, 'ASSET', 'Cash', 0, $amt, $expDetail);
         }
     } catch (Exception $e) {}
 
     // 4. Manual Transactions (Money In / Money Out; exclude receipts & vendor_payments already handled above)
     try {
-        $txSql = "SELECT t.direction, t.category, t.category_id as bank_account_id, a.name as bank_name, SUM(t.amount) as sum
+        $txSql = "SELECT t.id, t.direction, t.category, t.category_id as bank_account_id, a.name as bank_name, t.amount, t.occurred_on, t.counterparty, t.note
                   FROM transactions t
                   LEFT JOIN accounts a ON t.category_id = a.id
                   WHERE t.company_id = ? AND (t.source IS NULL OR t.source NOT IN ('receipt', 'vendor_payment'))";
@@ -226,25 +301,30 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             $txParams[] = $sDate;
             $txParams[] = $eDate;
         }
-        $txSql .= " GROUP BY t.direction, t.category, t.category_id, a.name";
+        $txSql .= " ORDER BY t.occurred_on DESC";
         $txStmt = $pdo->prepare($txSql);
         $txStmt->execute($txParams);
         foreach ($txStmt->fetchAll(PDO::FETCH_ASSOC) as $tx) {
-            $amt = (float)$tx['sum'];
+            $amt = (float)($tx['amount'] ?? 0);
             if ($amt <= 0) continue;
             $cat = ucfirst(trim($tx['category'] ?: 'General'));
             $bankName = $tx['bank_name'] ?: 'Cash / Bank';
             $bankId = $tx['bank_account_id'] ?: ('v-cash-' . md5($bankName));
+            $txDetail = [
+                'date'        => $tx['occurred_on'],
+                'source'      => $tx['direction'] === 'inflow' ? 'Money In' : 'Money Out',
+                'reference'   => 'TX-' . strtoupper(substr($tx['id'], 0, 6)),
+                'description' => trim(($tx['counterparty'] ?: '') . ($tx['note'] ? ' - ' . $tx['note'] : '')) ?: $cat,
+            ];
             if ($tx['direction'] === 'inflow') {
-                $addBal($bankId, $bankName, 'ASSET', 'Cash', $amt, 0);
-                // Classify as Equity/Liability only for explicit capital/owner/loan categories; all other business inflows go to Revenue (P&L)
+                $addBal($bankId, $bankName, 'ASSET', 'Cash', $amt, 0, $txDetail);
                 $isEquity = (bool)preg_match('/\b(capital|equity|owner|investment|opening|funding)\b/i', $cat);
                 $isLoan   = (bool)preg_match('/\b(loan|borrowing|debt)\b/i', $cat);
                 $type = $isEquity ? 'EQUITY' : ($isLoan ? 'LIABILITY' : 'REVENUE');
-                $addBal('v-cat-' . md5($cat), $cat, $type, $type === 'REVENUE' ? 'Operating Revenue' : '', 0, $amt);
+                $addBal('v-cat-' . md5($cat), $cat, $type, $type === 'REVENUE' ? 'Operating Revenue' : '', 0, $amt, $txDetail);
             } else {
-                $addBal('v-cat-' . md5($cat), $cat, 'EXPENSE', 'Operating Expense', $amt, 0);
-                $addBal($bankId, $bankName, 'ASSET', 'Cash', 0, $amt);
+                $addBal('v-cat-' . md5($cat), $cat, 'EXPENSE', 'Operating Expense', $amt, 0, $txDetail);
+                $addBal($bankId, $bankName, 'ASSET', 'Cash', 0, $amt, $txDetail);
             }
         }
     } catch (Exception $e) {}
@@ -277,63 +357,107 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             if ($t === 'stock_purchase') {
                 $amt = (float)($d['total_amount'] ?? 0);
                 if ($amt <= 0) continue;
-                // Debit Inventory Asset, Credit Accounts Payable
-                $addBal('v-inv', 'Inventory / Stock Purchases', 'ASSET', 'Current Asset', $amt, 0);
-                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt);
-                // If marked PAID directly without a separate vendor_payment row, settle AP -> Cash / Bank
+                $spDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Stock Purchase',
+                    'reference'   => $d['number'] ?? ('BILL-' . substr($pbr['id'], 0, 6)),
+                    'description' => ($d['vendor_name'] ?? $d['vendor_id_name'] ?? 'Vendor') . (!empty($d['reference']) ? ' (' . $d['reference'] . ')' : ''),
+                ];
+                $addBal('v-inv', 'Inventory / Stock Purchases', 'ASSET', 'Current Asset', $amt, 0, $spDetail);
+                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt, $spDetail);
                 if (strtoupper($d['status'] ?? '') === 'PAID' && !isset($paidPurchaseIds[$pbr['id']])) {
-                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0);
-                    $addBal('v-cash-sp', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt);
+                    $spPayDetail = [
+                        'date'        => $dt,
+                        'source'      => 'Stock Purchase Payment',
+                        'reference'   => $d['number'] ?? ('BILL-' . substr($pbr['id'], 0, 6)),
+                        'description' => 'Paid stock purchase — ' . ($d['vendor_name'] ?? $d['vendor_id_name'] ?? 'Vendor'),
+                    ];
+                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0, $spPayDetail);
+                    $addBal('v-cash-sp', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $spPayDetail);
                 }
             } elseif ($t === 'purchase_order') {
-                // Only include POs that are RECEIVED / BILLED / PAID and NOT already converted to a stock_purchase
                 $st = strtoupper($d['status'] ?? '');
                 if (!in_array($st, ['RECEIVED', 'BILLED', 'PAID'], true)) continue;
                 if (isset($convertedPoIds[$pbr['id']])) continue;
                 $amt = (float)($d['total_amount'] ?? 0);
                 if ($amt <= 0) continue;
-                $addBal('v-inv', 'Inventory / Stock Purchases', 'ASSET', 'Current Asset', $amt, 0);
-                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt);
+                $poDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Purchase Order',
+                    'reference'   => $d['number'] ?? ('PO-' . substr($pbr['id'], 0, 6)),
+                    'description' => ($d['vendor_name'] ?? $d['vendor_id_name'] ?? 'Vendor') . ' (' . $st . ')',
+                ];
+                $addBal('v-inv', 'Inventory / Stock Purchases', 'ASSET', 'Current Asset', $amt, 0, $poDetail);
+                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt, $poDetail);
                 if ($st === 'PAID' && !isset($paidPurchaseIds[$pbr['id']])) {
-                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0);
-                    $addBal('v-cash-po', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt);
+                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0, $poDetail);
+                    $addBal('v-cash-po', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $poDetail);
                 }
             } elseif ($t === 'vendor_payment') {
                 $amt = (float)($d['amount'] ?? 0);
                 if ($amt <= 0) continue;
                 $method = !empty($d['payment_method']) ? ucwords(str_replace('_', ' ', strtolower($d['payment_method']))) : 'Cash / Bank';
                 $cashName = (stripos($method, 'cash') !== false) ? 'Cash on Hand' : 'Bank Account (' . $method . ')';
-                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0);
-                $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', 0, $amt);
+                $vpDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Vendor Payment',
+                    'reference'   => $d['number'] ?? ('VPAY-' . substr($pbr['id'], 0, 6)),
+                    'description' => ($d['vendor_name'] ?? 'Vendor') . (!empty($d['notes']) ? ' - ' . $d['notes'] : ''),
+                ];
+                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0, $vpDetail);
+                $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', 0, $amt, $vpDetail);
             } elseif ($t === 'simple_entry') {
-                // Skip if already posted into journal_entries/journal_lines
                 if (!empty($d['journal_entry_id'])) continue;
                 $amt = (float)($d['amount'] ?? 0);
                 if ($amt <= 0) continue;
                 $debitName = $d['debit_account_name'] ?? 'General Account';
                 $creditName = $d['credit_account_name'] ?? 'General Account';
-                $addBal($d['debit_account_id'] ?? 'v-se-dr', $debitName, 'ASSET', '', $amt, 0);
-                $addBal($d['credit_account_id'] ?? 'v-se-cr', $creditName, 'LIABILITY', '', 0, $amt);
+                $seDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Simple Entry',
+                    'reference'   => $d['reference'] ?? 'JV',
+                    'description' => $d['description'] ?? 'Simple accounting entry',
+                ];
+                $addBal($d['debit_account_id'] ?? 'v-se-dr', $debitName, 'ASSET', '', $amt, 0, $seDetail);
+                $addBal($d['credit_account_id'] ?? 'v-se-cr', $creditName, 'LIABILITY', '', 0, $amt, $seDetail);
             } elseif ($t === 'payroll_run') {
                 $amt = (float)($d['total_net'] ?? $d['total_gross'] ?? 0);
                 if ($amt <= 0) continue;
-                $addBal('v-payroll-exp', 'Payroll & Salaries Expense', 'EXPENSE', 'Operating Expense', $amt, 0);
-                $addBal('v-cash-pay', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt);
+                $payDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Payroll Run',
+                    'reference'   => $d['month'] ?? 'PAYROLL',
+                    'description' => $d['notes'] ?? ('Monthly payroll — ' . ($d['month'] ?? '')),
+                ];
+                $addBal('v-payroll-exp', 'Payroll & Salaries Expense', 'EXPENSE', 'Operating Expense', $amt, 0, $payDetail);
+                $addBal('v-cash-pay', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $payDetail);
             } elseif ($t === 'reimbursement') {
                 $amt = (float)($d['amount'] ?? 0);
                 if ($amt <= 0) continue;
-                $addBal('v-reimb-exp', 'Employee Reimbursements', 'EXPENSE', 'Operating Expense', $amt, 0);
+                $reimbDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Reimbursement',
+                    'reference'   => $d['number'] ?? 'REIMB',
+                    'description' => ($d['employee_name'] ?? 'Employee') . (!empty($d['description']) ? ' - ' . $d['description'] : ''),
+                ];
+                $addBal('v-reimb-exp', 'Employee Reimbursements', 'EXPENSE', 'Operating Expense', $amt, 0, $reimbDetail);
                 $st = strtoupper($d['status'] ?? '');
                 if ($st === 'PAID') {
-                    $addBal('v-cash-reimb', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt);
+                    $addBal('v-cash-reimb', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $reimbDetail);
                 } else {
-                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt);
+                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt, $reimbDetail);
                 }
             } elseif ($t === 'credit_note') {
                 $amt = (float)($d['amount'] ?? $d['total_amount'] ?? 0);
                 if ($amt <= 0) continue;
-                $addBal('v-sales-ret', 'Sales Returns & Credit Notes', 'REVENUE', 'Contra Revenue', $amt, 0);
-                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt);
+                $cnDetail = [
+                    'date'        => $dt,
+                    'source'      => 'Credit Note',
+                    'reference'   => $d['number'] ?? 'CN',
+                    'description' => $d['reason'] ?? $d['notes'] ?? 'Sales credit note',
+                ];
+                $addBal('v-sales-ret', 'Sales Returns & Credit Notes', 'REVENUE', 'Contra Revenue', $amt, 0, $cnDetail);
+                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $cnDetail);
             }
         }
     } catch (Exception $e) {}
@@ -526,8 +650,13 @@ switch ($action) {
                 $netCr = $cr - $dr;
             }
             if ($netDr > 0.005 || $netCr > 0.005) {
+                $entries = $acc['entries'] ?? [];
+                usort($entries, function($a, $b) {
+                    return strcmp($b['date'] ?? '', $a['date'] ?? '');
+                });
                 $finalBalances[] = [
                     'id' => $acc['id'],
+                    'code' => $acc['code'] ?? '',
                     'name' => $acc['name'],
                     'type' => $acc['type'] ?: 'GENERAL',
                     'sub_type' => $acc['sub_type'] ?: '',
@@ -535,6 +664,8 @@ switch ($action) {
                     'credit' => round($netCr, 2),
                     'grossDebit' => round($dr, 2),
                     'grossCredit' => round($cr, 2),
+                    'entryCount' => count($entries),
+                    'entries' => $entries,
                 ];
                 $totDebit += $netDr;
                 $totCredit += $netCr;
