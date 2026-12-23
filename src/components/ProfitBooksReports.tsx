@@ -290,12 +290,12 @@ function buildAllEntries(data: any): PrintableEntry[] {
 
   (data.bankAccounts || []).forEach((ba: any) => {
     const ob = Number(ba.opening_balance || 0);
+    if (ob <= 0) return;
     const bankTitle = (ba.bank_name || ba.name || "Bank Account").trim();
     const accTitle = (ba.account_name || "").trim();
     const fullName = accTitle && accTitle.toLowerCase() !== bankTitle.toLowerCase()
       ? `${bankTitle} — ${accTitle}`
       : bankTitle;
-    if (ob <= 0 || seenAccNames.has(fullName.toLowerCase()) || seenAccNames.has(bankTitle.toLowerCase())) return;
     entries.push({
       id: `ob-ba-${ba.id}`,
       entryType: "Opening Balance",
