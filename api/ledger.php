@@ -1,6 +1,7 @@
 <?php
 // ledger.php
 require_once 'db.php';
+require_once 'coa.php';
 define('AUTH_AS_LIB', true);
 require_once 'auth.php';
 
@@ -76,12 +77,14 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
                 'reference'   => $acc['code'] ? ('OB-' . $acc['code']) : 'OPENING',
                 'description' => 'Opening balance for ' . $acc['name'],
             ];
+            $enriched = enrichAccountWithCoaMeta($acc);
+            $isDebitNormal = ($enriched['normal_balance'] === 'Dr');
             if (($isDebitNormal && $ob > 0) || (!$isDebitNormal && $ob < 0)) {
-                $amt = abs($ob);
+                $amt = koboRound(abs($ob));
                 $addBal($acc['id'], $acc['name'], $t, $acc['sub_type'], $amt, 0, $obDetail, $acc['code'] ?? '');
                 $openingNetDiff += $amt;
             } else {
-                $amt = abs($ob);
+                $amt = koboRound(abs($ob));
                 $addBal($acc['id'], $acc['name'], $t, $acc['sub_type'], 0, $amt, $obDetail, $acc['code'] ?? '');
                 $openingNetDiff -= $amt;
             }
@@ -109,7 +112,7 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         }
     } catch (Exception $e) {}
 
-    // Auto-balance opening balances with Opening Balance Equity
+    // Auto-balance opening balances with 3000 Opening Balance Equity
     if (abs($openingNetDiff) >= 0.01) {
         $obeDetail = [
             'date'        => date('Y-m-d'),
@@ -118,9 +121,9 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             'description' => 'Auto-balancing offset for account opening balances',
         ];
         if ($openingNetDiff > 0) {
-            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', 'Opening Equity', 0, $openingNetDiff, $obeDetail);
+            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', "Owner's funds", 0, koboRound($openingNetDiff), $obeDetail, '3000');
         } else {
-            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', 'Opening Equity', abs($openingNetDiff), 0, $obeDetail);
+            $addBal('v-obe', 'Opening Balance Equity', 'EQUITY', "Owner's funds", koboRound(abs($openingNetDiff)), 0, $obeDetail, '3000');
         }
     }
 
@@ -158,7 +161,7 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         }
     } catch (Exception $e) {}
 
-    // 2. Sales Invoices + Customer Payments / Receipts
+    // 2. Sales Invoices + Customer Payments / Receipts (aligned with RULE-CASH_SALE-v1 & COA-v1)
     $paidInvoiceIds = [];
     $seenPaymentRefs = [];
     try {
@@ -168,18 +171,20 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             $d = json_decode($rcr['data'] ?? '{}', true) ?: [];
             $dt = substr($d['date'] ?? $rcr['created_at'] ?? '', 0, 10);
             if ($hasDateFilter && $dt && ($dt < $sDate || $dt > $eDate)) continue;
-            $amt = (float)($d['amount'] ?? 0);
+            $amt = koboRound((float)($d['amount'] ?? 0));
             if ($amt <= 0) continue;
-            $method = !empty($d['payment_method']) ? ucwords(str_replace('_', ' ', strtolower($d['payment_method']))) : 'Cash / Bank';
-            $cashName = (stripos($method, 'cash') !== false) ? 'Cash on Hand' : 'Bank Account (' . $method . ')';
+            $method = strtolower((string)($d['payment_method'] ?? 'bank'));
+            $isCash = (strpos($method, 'cash') !== false);
+            $cashCode = $isCash ? '1000' : '1010';
+            $cashName = $isCash ? 'Cash' : 'Bank';
             $rcDetail = [
                 'date'        => $dt,
                 'source'      => 'Customer Receipt',
                 'reference'   => $d['number'] ?? ('RCP-' . substr($rcr['id'], 0, 6)),
                 'description' => ($d['customer_name'] ?? 'Customer') . (!empty($d['notes']) ? ' - ' . $d['notes'] : ''),
             ];
-            $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', $amt, 0, $rcDetail);
-            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $rcDetail);
+            $addBal('v-cash-' . $cashCode, $cashName, 'ASSET', 'Current assets', $amt, 0, $rcDetail, $cashCode);
+            $addBal('v-debtors', 'Debtors', 'ASSET', 'Current assets', 0, $amt, $rcDetail, '1100');
             if (!empty($d['invoice_id'])) $paidInvoiceIds[$d['invoice_id']] = true;
             if (!empty($d['number'])) $seenPaymentRefs[$d['number']] = true;
         }
@@ -200,24 +205,52 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         $cpStmt->execute($cpParams);
         foreach ($cpStmt->fetchAll(PDO::FETCH_ASSOC) as $cp) {
             if (!empty($cp['reference']) && isset($seenPaymentRefs[$cp['reference']])) continue;
-            $amt = (float)($cp['amount'] ?? 0);
+            $amt = koboRound((float)($cp['amount'] ?? 0));
             if ($amt <= 0) continue;
-            $method = !empty($cp['payment_method']) ? ucwords(str_replace('_', ' ', strtolower($cp['payment_method']))) : 'Cash / Bank';
-            $cashName = (stripos($method, 'cash') !== false) ? 'Cash on Hand' : 'Bank Account (' . $method . ')';
+            $method = strtolower((string)($cp['payment_method'] ?? 'bank'));
+            $isCash = (strpos($method, 'cash') !== false);
+            $cashCode = $isCash ? '1000' : '1010';
+            $cashName = $isCash ? 'Cash' : 'Bank';
             $cpDetail = [
                 'date'        => $cp['date'],
                 'source'      => 'Customer Payment',
                 'reference'   => $cp['reference'] ?: 'PAY',
                 'description' => ($cp['customer_name'] ?: 'Customer') . ($cp['notes'] ? ' - ' . $cp['notes'] : ''),
             ];
-            $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', $amt, 0, $cpDetail);
-            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $cpDetail);
+            $addBal('v-cash-' . $cashCode, $cashName, 'ASSET', 'Current assets', $amt, 0, $cpDetail, $cashCode);
+            $addBal('v-debtors', 'Debtors', 'ASSET', 'Current assets', 0, $amt, $cpDetail, '1100');
         }
     } catch (Exception $e) {}
 
-    // Now process ALL non-cancelled Sales Invoices so every recorded sale appears in Trial Balance & P&L
+    // Preload perpetual COGS per sales invoice from stock_move records (RULE-CASH_SALE-v1 §2 & §3)
+    $cogsByInvoice = [];
     try {
-        $siSql = "SELECT i.id, i.invoice_number, i.total_amount, i.status, i.issue_date, c.name as customer_name
+        $smStmt = $pdo->prepare("SELECT data FROM pb_records WHERE company_id = ? AND type = 'stock_move'");
+        $smStmt->execute([$companyId]);
+        $prodCosts = [];
+        $pStmt = $pdo->prepare("SELECT id, data FROM pb_records WHERE company_id = ? AND type = 'product'");
+        $pStmt->execute([$companyId]);
+        foreach ($pStmt->fetchAll(PDO::FETCH_ASSOC) as $pr) {
+            $pd = json_decode($pr['data'] ?? '{}', true) ?: [];
+            $prodCosts[$pr['id']] = (float)($pd['cost_price'] ?? $pd['purchase_price'] ?? 0);
+        }
+        foreach ($smStmt->fetchAll(PDO::FETCH_ASSOC) as $smr) {
+            $sd = json_decode($smr['data'] ?? '{}', true) ?: [];
+            if (($sd['kind'] ?? '') !== 'sale') continue;
+            $invIdKey = $sd['invoice_id'] ?? '';
+            if (!$invIdKey) continue;
+            $qtySold = abs((float)($sd['qty'] ?? 0));
+            $unitCost = isset($sd['unit_cost']) ? (float)$sd['unit_cost'] : ($prodCosts[$sd['product_id'] ?? ''] ?? 0);
+            $lineCogs = isset($sd['cogs']) && (float)$sd['cogs'] > 0 ? (float)$sd['cogs'] : koboRound($qtySold * $unitCost);
+            if ($lineCogs > 0) {
+                $cogsByInvoice[$invIdKey] = koboRound(($cogsByInvoice[$invIdKey] ?? 0.0) + $lineCogs);
+            }
+        }
+    } catch (Exception $e) {}
+
+    // Process ALL non-cancelled Sales Invoices using RULE-CASH_SALE-v1 (VAT split + COGS/Stock + zero-line omission)
+    try {
+        $siSql = "SELECT i.id, i.invoice_number, i.subtotal, i.tax_amount, i.total_amount, i.status, i.issue_date, c.name as customer_name
                   FROM sales_invoices i
                   LEFT JOIN customers c ON c.id = i.customer_id
                   WHERE i.company_id = ? AND (i.status IS NULL OR UPPER(i.status) != 'CANCELLED')";
@@ -230,27 +263,50 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         $siStmt = $pdo->prepare($siSql);
         $siStmt->execute($siParams);
         foreach ($siStmt->fetchAll(PDO::FETCH_ASSOC) as $inv) {
-            $amt = (float)($inv['total_amount'] ?? 0);
-            if ($amt <= 0) continue;
+            $gross = koboRound((float)($inv['total_amount'] ?? 0));
+            if ($gross <= 0) continue;
+            $vat = koboRound((float)($inv['tax_amount'] ?? 0));
+            $net = koboRound((float)($inv['subtotal'] ?? 0));
+            if ($net <= 0 || abs(($net + $vat) - $gross) > 0.02) {
+                $net = koboRound(max(0, $gross - $vat));
+            }
+            $isDirectCashSale = (strtoupper($inv['status'] ?? '') === 'PAID' && !isset($paidInvoiceIds[$inv['id']]));
+            $invRef = $inv['invoice_number'] ?: ('INV-' . substr($inv['id'], 0, 6));
             $invDetail = [
                 'date'        => $inv['issue_date'],
-                'source'      => 'Sales Invoice',
-                'reference'   => $inv['invoice_number'] ?: ('INV-' . substr($inv['id'], 0, 6)),
+                'source'      => $isDirectCashSale ? 'Cash Sale' : 'Sales Invoice',
+                'reference'   => $invRef,
                 'description' => ($inv['customer_name'] ?: 'Customer') . ' (' . ($inv['status'] ?: 'ISSUED') . ')',
             ];
-            $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', $amt, 0, $invDetail);
-            $addBal('v-sales', 'Sales Revenue', 'REVENUE', 'Operating Revenue', 0, $amt, $invDetail);
 
-            // If marked PAID directly without a separate receipt row, settle AR -> Cash / Bank on Balance Sheet
-            if (strtoupper($inv['status'] ?? '') === 'PAID' && !isset($paidInvoiceIds[$inv['id']])) {
-                $paidDetail = [
+            // Line 1 (Dr): CASH_OR_BANK (1000 Cash) for cash/paid sale, or DEBTORS (1100 Debtors) for credit sale
+            if ($isDirectCashSale) {
+                $addBal('v-cash-1000', 'Cash', 'ASSET', 'Current assets', $gross, 0, $invDetail, '1000');
+            } else {
+                $addBal('v-debtors', 'Debtors', 'ASSET', 'Current assets', $gross, 0, $invDetail, '1100');
+            }
+
+            // Line 3 (Cr): SALES_REVENUE (4000 Sales) = net (excluding VAT)
+            if ($net > 0) {
+                $addBal('v-sales', 'Sales', 'REVENUE', 'Revenue and other income', 0, $net, $invDetail, '4000');
+            }
+
+            // Line 4 (Cr): VAT_OUTPUT (2100 VAT Output Payable) = vat (omitted when vat = 0, Rule R3)
+            if ($vat > 0) {
+                $addBal('v-vat-out', 'VAT Output Payable', 'LIABILITY', 'Current liabilities', 0, $vat, $invDetail, '2100');
+            }
+
+            // Lines 2 & 5 (Perpetual Stock / COGS): omitted when cogs = 0 (services, Rule R3)
+            $cogs = $cogsByInvoice[$inv['id']] ?? 0.0;
+            if ($cogs > 0) {
+                $cogsDetail = [
                     'date'        => $inv['issue_date'],
-                    'source'      => 'Invoice Payment',
-                    'reference'   => $inv['invoice_number'] ?: ('INV-' . substr($inv['id'], 0, 6)),
-                    'description' => 'Paid invoice settlement — ' . ($inv['customer_name'] ?: 'Customer'),
+                    'source'      => 'Cost of Goods Sold',
+                    'reference'   => $invRef,
+                    'description' => 'Batch cost of goods sold — ' . ($inv['customer_name'] ?: 'Customer'),
                 ];
-                $addBal('v-cash-sales', 'Cash / Bank', 'ASSET', 'Cash', $amt, 0, $paidDetail);
-                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $paidDetail);
+                $addBal('v-cogs', 'Direct Cost of Goods or Services', 'EXPENSE', 'Cost of goods sold', $cogs, 0, $cogsDetail, '5000');
+                $addBal('v-stock', 'Stock', 'ASSET', 'Current assets', 0, $cogs, $cogsDetail, '1300');
             }
         }
     } catch (Exception $e) {}
@@ -355,16 +411,24 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
             if ($hasDateFilter && $dt && ($dt < $sDate || $dt > $eDate)) continue;
 
             if ($t === 'stock_purchase') {
-                $amt = (float)($d['total_amount'] ?? 0);
-                if ($amt <= 0) continue;
+                $gross = koboRound((float)($d['total_amount'] ?? 0));
+                if ($gross <= 0) continue;
+                $vat = koboRound((float)($d['tax_amount'] ?? 0));
+                $net = koboRound((float)($d['subtotal'] ?? 0));
+                if ($net <= 0 || abs(($net + $vat) - $gross) > 0.02) {
+                    $net = koboRound(max(0, $gross - $vat));
+                }
                 $spDetail = [
                     'date'        => $dt,
                     'source'      => 'Stock Purchase',
                     'reference'   => $d['number'] ?? ('BILL-' . substr($pbr['id'], 0, 6)),
                     'description' => ($d['vendor_name'] ?? $d['vendor_id_name'] ?? 'Vendor') . (!empty($d['reference']) ? ' (' . $d['reference'] . ')' : ''),
                 ];
-                $addBal('v-inv', 'Inventory / Stock Purchases', 'ASSET', 'Current Asset', $amt, 0, $spDetail);
-                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt, $spDetail);
+                $addBal('v-stock', 'Stock', 'ASSET', 'Current assets', $net, 0, $spDetail, '1300');
+                if ($vat > 0) {
+                    $addBal('v-vat-in', 'VAT Input Recoverable', 'ASSET', 'Current assets', $vat, 0, $spDetail, '1200');
+                }
+                $addBal('v-creditors', 'Creditors', 'LIABILITY', 'Current liabilities', 0, $gross, $spDetail, '2000');
                 if (strtoupper($d['status'] ?? '') === 'PAID' && !isset($paidPurchaseIds[$pbr['id']])) {
                     $spPayDetail = [
                         'date'        => $dt,
@@ -372,43 +436,53 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
                         'reference'   => $d['number'] ?? ('BILL-' . substr($pbr['id'], 0, 6)),
                         'description' => 'Paid stock purchase — ' . ($d['vendor_name'] ?? $d['vendor_id_name'] ?? 'Vendor'),
                     ];
-                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0, $spPayDetail);
-                    $addBal('v-cash-sp', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $spPayDetail);
+                    $addBal('v-creditors', 'Creditors', 'LIABILITY', 'Current liabilities', $gross, 0, $spPayDetail, '2000');
+                    $addBal('v-cash-1010', 'Bank', 'ASSET', 'Current assets', 0, $gross, $spPayDetail, '1010');
                 }
             } elseif ($t === 'purchase_order') {
                 $st = strtoupper($d['status'] ?? '');
                 if (!in_array($st, ['RECEIVED', 'BILLED', 'PAID'], true)) continue;
                 if (isset($convertedPoIds[$pbr['id']])) continue;
-                $amt = (float)($d['total_amount'] ?? 0);
-                if ($amt <= 0) continue;
+                $gross = koboRound((float)($d['total_amount'] ?? 0));
+                if ($gross <= 0) continue;
+                $vat = koboRound((float)($d['tax_amount'] ?? 0));
+                $net = koboRound((float)($d['subtotal'] ?? 0));
+                if ($net <= 0 || abs(($net + $vat) - $gross) > 0.02) {
+                    $net = koboRound(max(0, $gross - $vat));
+                }
                 $poDetail = [
                     'date'        => $dt,
                     'source'      => 'Purchase Order',
                     'reference'   => $d['number'] ?? ('PO-' . substr($pbr['id'], 0, 6)),
                     'description' => ($d['vendor_name'] ?? $d['vendor_id_name'] ?? 'Vendor') . ' (' . $st . ')',
                 ];
-                $addBal('v-inv', 'Inventory / Stock Purchases', 'ASSET', 'Current Asset', $amt, 0, $poDetail);
-                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt, $poDetail);
+                $addBal('v-stock', 'Stock', 'ASSET', 'Current assets', $net, 0, $poDetail, '1300');
+                if ($vat > 0) {
+                    $addBal('v-vat-in', 'VAT Input Recoverable', 'ASSET', 'Current assets', $vat, 0, $poDetail, '1200');
+                }
+                $addBal('v-creditors', 'Creditors', 'LIABILITY', 'Current liabilities', 0, $gross, $poDetail, '2000');
                 if ($st === 'PAID' && !isset($paidPurchaseIds[$pbr['id']])) {
-                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0, $poDetail);
-                    $addBal('v-cash-po', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $poDetail);
+                    $addBal('v-creditors', 'Creditors', 'LIABILITY', 'Current liabilities', $gross, 0, $poDetail, '2000');
+                    $addBal('v-cash-1010', 'Bank', 'ASSET', 'Current assets', 0, $gross, $poDetail, '1010');
                 }
             } elseif ($t === 'vendor_payment') {
-                $amt = (float)($d['amount'] ?? 0);
+                $amt = koboRound((float)($d['amount'] ?? 0));
                 if ($amt <= 0) continue;
-                $method = !empty($d['payment_method']) ? ucwords(str_replace('_', ' ', strtolower($d['payment_method']))) : 'Cash / Bank';
-                $cashName = (stripos($method, 'cash') !== false) ? 'Cash on Hand' : 'Bank Account (' . $method . ')';
+                $method = strtolower((string)($d['payment_method'] ?? 'bank'));
+                $isCash = (strpos($method, 'cash') !== false);
+                $cashCode = $isCash ? '1000' : '1010';
+                $cashName = $isCash ? 'Cash' : 'Bank';
                 $vpDetail = [
                     'date'        => $dt,
                     'source'      => 'Vendor Payment',
                     'reference'   => $d['number'] ?? ('VPAY-' . substr($pbr['id'], 0, 6)),
                     'description' => ($d['vendor_name'] ?? 'Vendor') . (!empty($d['notes']) ? ' - ' . $d['notes'] : ''),
                 ];
-                $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', $amt, 0, $vpDetail);
-                $addBal('v-cash-' . md5($cashName), $cashName, 'ASSET', 'Cash', 0, $amt, $vpDetail);
+                $addBal('v-creditors', 'Creditors', 'LIABILITY', 'Current liabilities', $amt, 0, $vpDetail, '2000');
+                $addBal('v-cash-' . $cashCode, $cashName, 'ASSET', 'Current assets', 0, $amt, $vpDetail, $cashCode);
             } elseif ($t === 'simple_entry') {
                 if (!empty($d['journal_entry_id'])) continue;
-                $amt = (float)($d['amount'] ?? 0);
+                $amt = koboRound((float)($d['amount'] ?? 0));
                 if ($amt <= 0) continue;
                 $debitName = $d['debit_account_name'] ?? 'General Account';
                 $creditName = $d['credit_account_name'] ?? 'General Account';
@@ -421,7 +495,7 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
                 $addBal($d['debit_account_id'] ?? 'v-se-dr', $debitName, 'ASSET', '', $amt, 0, $seDetail);
                 $addBal($d['credit_account_id'] ?? 'v-se-cr', $creditName, 'LIABILITY', '', 0, $amt, $seDetail);
             } elseif ($t === 'payroll_run') {
-                $amt = (float)($d['total_net'] ?? $d['total_gross'] ?? 0);
+                $amt = koboRound((float)($d['total_net'] ?? $d['total_gross'] ?? 0));
                 if ($amt <= 0) continue;
                 $payDetail = [
                     'date'        => $dt,
@@ -429,10 +503,10 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
                     'reference'   => $d['month'] ?? 'PAYROLL',
                     'description' => $d['notes'] ?? ('Monthly payroll — ' . ($d['month'] ?? '')),
                 ];
-                $addBal('v-payroll-exp', 'Payroll & Salaries Expense', 'EXPENSE', 'Operating Expense', $amt, 0, $payDetail);
-                $addBal('v-cash-pay', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $payDetail);
+                $addBal('v-salaries', 'Salaries & Wages', 'EXPENSE', 'Expenses', $amt, 0, $payDetail, '6000');
+                $addBal('v-cash-1010', 'Bank', 'ASSET', 'Current assets', 0, $amt, $payDetail, '1010');
             } elseif ($t === 'reimbursement') {
-                $amt = (float)($d['amount'] ?? 0);
+                $amt = koboRound((float)($d['amount'] ?? 0));
                 if ($amt <= 0) continue;
                 $reimbDetail = [
                     'date'        => $dt,
@@ -440,24 +514,29 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
                     'reference'   => $d['number'] ?? 'REIMB',
                     'description' => ($d['employee_name'] ?? 'Employee') . (!empty($d['description']) ? ' - ' . $d['description'] : ''),
                 ];
-                $addBal('v-reimb-exp', 'Employee Reimbursements', 'EXPENSE', 'Operating Expense', $amt, 0, $reimbDetail);
+                $addBal('v-reimb-exp', 'General Office Expenses', 'EXPENSE', 'Expenses', $amt, 0, $reimbDetail, '6150');
                 $st = strtoupper($d['status'] ?? '');
                 if ($st === 'PAID') {
-                    $addBal('v-cash-reimb', 'Cash / Bank', 'ASSET', 'Cash', 0, $amt, $reimbDetail);
+                    $addBal('v-cash-1010', 'Bank', 'ASSET', 'Current assets', 0, $amt, $reimbDetail, '1010');
                 } else {
-                    $addBal('v-ap', 'Accounts Payable', 'LIABILITY', 'Current Liability', 0, $amt, $reimbDetail);
+                    $addBal('v-creditors', 'Creditors', 'LIABILITY', 'Current liabilities', 0, $amt, $reimbDetail, '2000');
                 }
             } elseif ($t === 'credit_note') {
-                $amt = (float)($d['amount'] ?? $d['total_amount'] ?? 0);
-                if ($amt <= 0) continue;
+                $gross = koboRound((float)($d['amount'] ?? $d['total_amount'] ?? 0));
+                if ($gross <= 0) continue;
+                $vat = koboRound((float)($d['tax_amount'] ?? 0));
+                $net = koboRound(max(0, $gross - $vat));
                 $cnDetail = [
                     'date'        => $dt,
                     'source'      => 'Credit Note',
                     'reference'   => $d['number'] ?? 'CN',
                     'description' => $d['reason'] ?? $d['notes'] ?? 'Sales credit note',
                 ];
-                $addBal('v-sales-ret', 'Sales Returns & Credit Notes', 'REVENUE', 'Contra Revenue', $amt, 0, $cnDetail);
-                $addBal('v-ar', 'Accounts Receivable', 'ASSET', 'Current Asset', 0, $amt, $cnDetail);
+                $addBal('v-sales-ret', 'Sales Returns', 'REVENUE', 'Revenue and other income', $net, 0, $cnDetail, '4100');
+                if ($vat > 0) {
+                    $addBal('v-vat-out', 'VAT Output Payable', 'LIABILITY', 'Current liabilities', $vat, 0, $cnDetail, '2100');
+                }
+                $addBal('v-debtors', 'Debtors', 'ASSET', 'Current assets', 0, $gross, $cnDetail, '1100');
             }
         }
     } catch (Exception $e) {}

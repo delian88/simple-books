@@ -1,6 +1,7 @@
 <?php
 // accounts.php
 require_once 'db.php';
+require_once 'coa.php';
 define('AUTH_AS_LIB', true);
 require_once 'auth.php';
 
@@ -10,14 +11,26 @@ $action    = $_GET['action'] ?? '';
 
 switch ($action) {
     case 'listAccounts':
-        $stmt = $pdo->prepare("SELECT * FROM accounts WHERE company_id = ? AND is_archived = 0 ORDER BY type, name");
+        $stmt = $pdo->prepare("SELECT * FROM accounts WHERE company_id = ? AND is_archived = 0 ORDER BY CAST(code AS UNSIGNED), code, name");
         $stmt->execute([$companyId]);
         $rows = $stmt->fetchAll();
+        if (count($rows) === 0) {
+            seedDefaultChartOfAccounts($pdo, $companyId);
+            $stmt->execute([$companyId]);
+            $rows = $stmt->fetchAll();
+        }
         foreach ($rows as &$r) {
             $r['openingBalance'] = (float)($r['opening_balance'] ?? 0);
             $r['subType']        = $r['sub_type'] ?? null;
+            $r = enrichAccountWithCoaMeta($r);
         }
+        unset($r);
         jsonResponse($rows);
+        break;
+
+    case 'seedDefaultAccounts':
+        $inserted = seedDefaultChartOfAccounts($pdo, $companyId);
+        jsonResponse(['ok' => true, 'inserted' => $inserted]);
         break;
 
     case 'addAccount':

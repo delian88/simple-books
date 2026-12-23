@@ -126,6 +126,12 @@ switch ($action) {
         $pdo->prepare("INSERT INTO company_users (id, user_id, company_id, role, status, created_at, updated_at) VALUES (?, ?, ?, 'OWNER', 'ACTIVE', ?, ?)")
             ->execute([bin2hex(random_bytes(9)), $userId, $companyId, $now, $now]);
 
+        // Seed KoboDash Default Chart of Accounts v1 (50 accounts) for every new business
+        try {
+            require_once __DIR__ . '/coa.php';
+            seedDefaultChartOfAccounts($pdo, $companyId);
+        } catch (Exception $e) {}
+
         $token = createJWT(['sub' => $userId, 'email' => $email, 'company' => $companyId, 'role' => 'OWNER']);
         jsonResponse(['ok' => true, 'token' => $token, 'user' => ['id' => $userId, 'email' => $email]]);
         break;

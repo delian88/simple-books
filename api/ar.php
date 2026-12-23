@@ -1,6 +1,7 @@
 <?php
 // ar.php - Accounts Receivable
 require_once 'db.php';
+require_once 'coa.php';
 define('AUTH_AS_LIB', true);
 require_once 'auth.php';
 
@@ -87,31 +88,71 @@ switch ($action) {
         $id    = bin2hex(random_bytes(9));
         $now   = date('Y-m-d H:i:s');
         $lines = $data['lines'] ?? [];
-        $subtotal = array_sum(array_column($lines, 'amount'));
-        $tax      = array_sum(array_map(fn($l) => ($l['amount'] ?? 0) * (($l['tax_rate'] ?? 0) / 100), $lines));
-        $total    = $subtotal + $tax;
 
+        // Half-up VAT rounding per item line to whole kobo (Rule R6, RULE-CASH_SALE-v1)
+        $subtotal = 0.0;
+        $tax      = 0.0;
+        foreach ($lines as &$l) {
+            $qty = (float)($l['quantity'] ?? 1);
+            $price = (float)($l['unit_price'] ?? 0);
+            $lineNet = koboRound(isset($l['amount']) && (float)$l['amount'] > 0 ? (float)$l['amount'] : ($qty * $price));
+            $lineVat = koboRound($lineNet * ((float)($l['tax_rate'] ?? 0) / 100));
+            $l['amount'] = $lineNet;
+            $subtotal = koboRound($subtotal + $lineNet);
+            $tax      = koboRound($tax + $lineVat);
+        }
+        unset($l);
+        $total = koboRound($subtotal + $tax);
+
+        // Preload product cost prices for perpetual COGS tracking (PID §4.10.5)
+        $productCostMap = [];
+        try {
+            $pStmt = $pdo->prepare("SELECT id, data FROM pb_records WHERE company_id = ? AND type = 'product'");
+            $pStmt->execute([$companyId]);
+            foreach ($pStmt->fetchAll(PDO::FETCH_ASSOC) as $pr) {
+                $pd = json_decode($pr['data'] ?? '{}', true) ?: [];
+                $productCostMap[$pr['id']] = (float)($pd['cost_price'] ?? $pd['purchase_price'] ?? 0);
+            }
+        } catch (Exception $e) {}
+
+        $defaultWh = null;
+        try {
+            $ws = $pdo->prepare("SELECT id FROM pb_records WHERE company_id = ? AND type = 'warehouse' ORDER BY created_at LIMIT 1");
+            $ws->execute([$companyId]);
+            $defaultWh = $ws->fetchColumn() ?: 'default';
+        } catch (Exception $e) {}
+
+        $invNumber = $data['invoice_number'] ?? ('INV-' . strtoupper(bin2hex(random_bytes(3))));
         $pdo->prepare("INSERT INTO sales_invoices (id, company_id, customer_id, invoice_number, issue_date, due_date, status, subtotal, tax_amount, total_amount, notes, terms, created_at, updated_at)
                        VALUES (?, ?, ?, ?, ?, ?, 'DRAFT', ?, ?, ?, ?, ?, ?, ?)")
-            ->execute([$id, $companyId, $data['customer_id'], $data['invoice_number'] ?? ('INV-' . strtoupper(bin2hex(random_bytes(3)))),
+            ->execute([$id, $companyId, $data['customer_id'], $invNumber,
                        $data['issue_date'] ?? $now, $data['due_date'] ?? $now,
                        $subtotal, $tax, $total, $data['notes'] ?? null, $data['terms'] ?? null, $now, $now]);
 
         foreach ($lines as $line) {
             $lid = bin2hex(random_bytes(9));
+            $qty = (float)($line['quantity'] ?? 1);
             $pdo->prepare("INSERT INTO sales_invoice_lines (id, invoice_id, description, quantity, unit_price, amount, tax_rate, created_at)
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-                ->execute([$lid, $id, $line['description'], $line['quantity'] ?? 1, $line['unit_price'] ?? 0, $line['amount'] ?? 0, $line['tax_rate'] ?? 0, $now]);
+                ->execute([$lid, $id, $line['description'], $qty, $line['unit_price'] ?? 0, $line['amount'] ?? 0, $line['tax_rate'] ?? 0, $now]);
             if (!empty($line['product_id'])) {
                 try {
-                    $ws = $pdo->prepare("SELECT id FROM pb_records WHERE company_id = ? AND type = 'warehouse' ORDER BY created_at LIMIT 1");
-                    $ws->execute([$companyId]);
-                    $wid = $line['warehouse_id'] ?? $ws->fetchColumn();
-                    if ($wid) {
-                        $move = json_encode(['product_id' => $line['product_id'], 'warehouse_id' => $wid, 'qty' => -abs((float)($line['quantity'] ?? 1)), 'kind' => 'sale', 'note' => 'Sales invoice', 'date' => date('Y-m-d')]);
-                        $pdo->prepare("INSERT INTO pb_records (id, company_id, type, data, created_by, created_at, updated_at) VALUES (?, ?, 'stock_move', ?, ?, ?, ?)")
-                            ->execute([bin2hex(random_bytes(9)), $companyId, $move, $userId, $now, $now]);
-                    }
+                    $wid = $line['warehouse_id'] ?? $defaultWh;
+                    $unitCost = isset($line['cost_price']) ? (float)$line['cost_price'] : ($productCostMap[$line['product_id']] ?? 0);
+                    $cogsAmt = koboRound(abs($qty) * $unitCost);
+                    $move = json_encode([
+                        'product_id'   => $line['product_id'],
+                        'warehouse_id' => $wid,
+                        'invoice_id'   => $id,
+                        'qty'          => -abs($qty),
+                        'unit_cost'    => $unitCost,
+                        'cogs'         => $cogsAmt,
+                        'kind'         => 'sale',
+                        'note'         => "Sales invoice $invNumber",
+                        'date'         => substr($data['issue_date'] ?? date('Y-m-d'), 0, 10),
+                    ]);
+                    $pdo->prepare("INSERT INTO pb_records (id, company_id, type, data, created_by, created_at, updated_at) VALUES (?, ?, 'stock_move', ?, ?, ?, ?)")
+                        ->execute([bin2hex(random_bytes(9)), $companyId, $move, $userId, $now, $now]);
                 } catch (Exception $e) {}
             }
         }
