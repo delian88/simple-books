@@ -65,10 +65,10 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         $accStmt->execute([$companyId]);
         foreach ($accStmt->fetchAll(PDO::FETCH_ASSOC) as $acc) {
             $lk = strtolower(trim($acc['name']));
-            $knownBankNames[$lk] = true;
             if (!empty($acc['code'])) $accountCodes[$lk] = $acc['code'];
             $ob = (float)($acc['opening_balance'] ?? 0);
             if (abs($ob) < 0.001) continue;
+            $knownBankNames[$lk] = true;
             $t = strtoupper($acc['type'] ?? 'ASSET');
             $isDebitNormal = in_array($t, ['ASSET', 'EXPENSE'], true);
             $obDetail = [
@@ -91,21 +91,28 @@ function computeConsolidatedAccountMap($pdo, $companyId, $start = null, $end = n
         }
     } catch (Exception $e) {}
 
-    // Also include bank_account opening balances from pb_records if not already in accounts
+    // Also include bank_account opening balances from pb_records if not already posted with a non-zero opening balance in accounts
     try {
         $baStmt = $pdo->prepare("SELECT id, data, created_at FROM pb_records WHERE company_id = ? AND type = 'bank_account'");
         $baStmt->execute([$companyId]);
+        $nextBankCode = 1011;
         foreach ($baStmt->fetchAll(PDO::FETCH_ASSOC) as $bar) {
             $d = json_decode($bar['data'] ?? '{}', true) ?: [];
-            $ob = (float)($d['opening_balance'] ?? 0);
-            $bName = trim($d['bank_name'] ?? $d['name'] ?? '');
-            if ($ob > 0 && $bName !== '' && !isset($knownBankNames[strtolower($bName)])) {
-                $addBal('v-ba-' . $bar['id'], $bName, 'ASSET', 'Cash', $ob, 0, [
+            $ob = koboRound((float)($d['opening_balance'] ?? 0));
+            $bankTitle = trim((string)($d['bank_name'] ?? $d['name'] ?? ''));
+            $accTitle  = trim((string)($d['account_name'] ?? ''));
+            $bName = ($bankTitle && $accTitle && strtolower($bankTitle) !== strtolower($accTitle))
+                ? "$bankTitle — $accTitle"
+                : ($bankTitle ?: $accTitle);
+            if ($ob > 0 && $bName !== '' && !isset($knownBankNames[strtolower($bName)]) && !isset($knownBankNames[strtolower($bankTitle)])) {
+                $isCash = stripos((string)($d['account_type'] ?? ''), 'cash') !== false;
+                $code = $isCash ? '1001' : (string)$nextBankCode++;
+                $addBal('v-ba-' . $bar['id'], $bName, 'ASSET', 'Current assets', $ob, 0, [
                     'date'        => $bar['created_at'] ?? date('Y-m-d'),
-                    'source'      => 'Opening Balance',
+                    'source'      => 'Bank Opening Balance',
                     'reference'   => $d['account_number'] ?? 'BANK-OB',
-                    'description' => 'Opening bank balance',
-                ]);
+                    'description' => trim(($d['account_type'] ?? 'Bank Account') . (!empty($d['account_number']) ? ' · Acct #' . $d['account_number'] : '')),
+                ], $code);
                 $openingNetDiff += $ob;
                 $knownBankNames[strtolower($bName)] = true;
             }

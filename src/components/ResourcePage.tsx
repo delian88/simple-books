@@ -236,7 +236,13 @@ export function ResourcePage({ title, subtitle, type, noun, columns, fields, lin
     },
   });
 
-  const refresh = () => qc.invalidateQueries({ queryKey: ["records", type] });
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["records", type] });
+    qc.invalidateQueries({ queryKey: ["reports_data"] });
+    qc.invalidateQueries({ queryKey: ["trial-balance"] });
+    qc.invalidateQueries({ queryKey: ["financial-statements"] });
+    qc.invalidateQueries({ queryKey: ["accounts"] });
+  };
 
   const saveMut = useMutation({
     mutationFn: ({ data, id }: { data: any; id?: string }) => saveRecord(type, data, id),

@@ -269,8 +269,8 @@ function buildAllEntries(data: any): PrintableEntry[] {
   const seenAccNames = new Set<string>();
   (data.accounts || []).forEach((acc: any) => {
     const ob = Number(acc.opening_balance || 0);
-    seenAccNames.add((acc.name || "").toLowerCase().trim());
     if (Math.abs(ob) < 0.01) return;
+    seenAccNames.add((acc.name || "").toLowerCase().trim());
     const isDebit = ["ASSET", "EXPENSE"].includes((acc.type || "").toUpperCase());
     entries.push({
       id: `ob-${acc.id}`,
@@ -290,20 +290,24 @@ function buildAllEntries(data: any): PrintableEntry[] {
 
   (data.bankAccounts || []).forEach((ba: any) => {
     const ob = Number(ba.opening_balance || 0);
-    const bName = ba.bank_name || ba.name || "Bank Account";
-    if (ob <= 0 || seenAccNames.has(bName.toLowerCase().trim())) return;
+    const bankTitle = (ba.bank_name || ba.name || "Bank Account").trim();
+    const accTitle = (ba.account_name || "").trim();
+    const fullName = accTitle && accTitle.toLowerCase() !== bankTitle.toLowerCase()
+      ? `${bankTitle} — ${accTitle}`
+      : bankTitle;
+    if (ob <= 0 || seenAccNames.has(fullName.toLowerCase()) || seenAccNames.has(bankTitle.toLowerCase())) return;
     entries.push({
       id: `ob-ba-${ba.id}`,
       entryType: "Opening Balance",
-      reference: `OB-BNK-${String(ba.id).slice(0, 5).toUpperCase()}`,
-      date: (ba.created_at || "").slice(0, 10),
-      party: `${bName} (${ba.account_number || "Bank"})`,
-      description: `Opening bank balance for ${bName}`,
+      reference: ba.account_number ? `BNK-${ba.account_number}` : `OB-BNK-${String(ba.id).slice(0, 5).toUpperCase()}`,
+      date: (ba.created_at || "").slice(0, 10) || new Date().toISOString().slice(0, 10),
+      party: `${fullName}${ba.account_number ? ` (${ba.account_number})` : ""}`,
+      description: `${ba.account_type || "Bank Account"} opening balance (${ba.currency || "NGN"})`,
       status: "POSTED",
       amount: ob,
       balanceSheetImpact: [
-        { account: bName, effect: "Debit", amount: ob, statement: "Balance Sheet" },
-        { account: "Opening Balance Equity", effect: "Credit", amount: ob, statement: "Balance Sheet" },
+        { account: fullName, effect: "Debit", amount: ob, statement: "Balance Sheet" },
+        { account: "Opening Balance Equity (3000)", effect: "Credit", amount: ob, statement: "Balance Sheet" },
       ],
     });
   });
@@ -1740,68 +1744,117 @@ function ReportViewerContent({
     );
   }
 
-  // 10. Cash Book
+  // 10. Cash & Bank Book (includes Bank Account opening balances + all cash/bank inflows & outflows)
   if (reportId === "cash-book") {
+    const bankOpeningRows = (bankAccounts || [])
+      .filter((ba: any) => Number(ba.opening_balance || 0) > 0)
+      .map((ba: any) => {
+        const bankTitle = (ba.bank_name || ba.name || "Bank Account").trim();
+        const accTitle = (ba.account_name || "").trim();
+        const fullName = accTitle && accTitle.toLowerCase() !== bankTitle.toLowerCase()
+          ? `${bankTitle} — ${accTitle}`
+          : bankTitle;
+        return {
+          id: `ba-ob-${ba.id}`,
+          occurred_on: (ba.created_at || "").slice(0, 10),
+          note: `${fullName} (${ba.account_number || ba.account_type || "Bank"}) — Opening Balance`,
+          counterparty: fullName,
+          category: "Opening Balance",
+          direction: "inflow",
+          amount: Number(ba.opening_balance || 0),
+          isOpeningBalance: true,
+        };
+      });
+
+    const cashBookRows = [...bankOpeningRows, ...transactions].sort((a: any, b: any) =>
+      String(b.occurred_on || "").localeCompare(String(a.occurred_on || ""))
+    );
+
+    const totalIn = cashBookRows.reduce((s: number, t: any) => s + (t.direction === "inflow" ? Number(t.amount || 0) : 0), 0);
+    const totalOut = cashBookRows.reduce((s: number, t: any) => s + (t.direction !== "inflow" ? Number(t.amount || 0) : 0), 0);
+
     return (
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Date</TableHead>
-            <TableHead>Description / Ref</TableHead>
-            <TableHead>Category</TableHead>
-            <TableHead className="text-right">Cash In (₦)</TableHead>
-            <TableHead className="text-right">Cash Out (₦)</TableHead>
-            <TableHead className="text-right no-print">Print</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {transactions.length === 0 ? (
-            <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No transactions found</TableCell></TableRow>
-          ) : (
-            transactions.map((t: any) => {
-              const isIn = t.direction === "inflow";
-              const amt = Number(t.amount || 0);
-              return (
-                <TableRow key={t.id}>
-                  <TableCell className="text-xs">{t.occurred_on?.slice(0, 10)}</TableCell>
-                  <TableCell className="text-sm">{t.note || t.counterparty || "Transaction"}</TableCell>
-                  <TableCell className="text-xs text-muted-foreground">{t.category}</TableCell>
-                  <TableCell className="text-right text-emerald-700 font-semibold">{isIn ? money(amt) : ""}</TableCell>
-                  <TableCell className="text-right text-red-600 font-semibold">{!isIn ? money(amt) : ""}</TableCell>
-                  <TableCell className="text-right no-print">
-                    <RowPrintBtn
-                      onClick={() =>
-                        printEntryVoucher(
-                          {
-                            id: t.id,
-                            entryType: "Cash / Bank Transaction",
-                            reference: `TX-${String(t.id).slice(0, 6).toUpperCase()}`,
-                            date: t.occurred_on?.slice(0, 10) || "",
-                            party: t.counterparty || t.category || "Transaction",
-                            description: t.note || t.category,
-                            status: isIn ? "INFLOW" : "OUTFLOW",
-                            amount: amt,
-                            balanceSheetImpact: isIn
-                              ? [
-                                  { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
-                                  { account: t.category || "Revenue / Equity", effect: "Credit", amount: amt, statement: "Balance Sheet" },
-                                ]
-                              : [
-                                  { account: t.category || "Expense", effect: "Debit", amount: amt, statement: "Income Statement" },
-                                  { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
-                                ],
-                          },
-                          company
-                        )
-                      }
-                    />
-                  </TableCell>
-                </TableRow>
-              );
-            })
-          )}
-        </TableBody>
-      </Table>
+      <div className="space-y-4">
+        <div className="grid grid-cols-3 gap-3">
+          <div className="p-3 bg-muted/30 rounded-lg">
+            <span className="text-xs text-muted-foreground">Total Cash / Bank In</span>
+            <p className="text-lg font-bold text-emerald-700">{money(totalIn)}</p>
+          </div>
+          <div className="p-3 bg-muted/30 rounded-lg">
+            <span className="text-xs text-muted-foreground">Total Cash / Bank Out</span>
+            <p className="text-lg font-bold text-red-600">{money(totalOut)}</p>
+          </div>
+          <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-lg">
+            <span className="text-xs text-emerald-800 font-semibold">Net Cash &amp; Bank Balance</span>
+            <p className="text-lg font-bold text-emerald-700">{money(totalIn - totalOut)}</p>
+          </div>
+        </div>
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Date</TableHead>
+              <TableHead>Description / Ref</TableHead>
+              <TableHead>Category</TableHead>
+              <TableHead className="text-right">Cash In (₦)</TableHead>
+              <TableHead className="text-right">Cash Out (₦)</TableHead>
+              <TableHead className="text-right no-print">Print</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {cashBookRows.length === 0 ? (
+              <TableRow><TableCell colSpan={6} className="text-center py-6 text-muted-foreground">No cash or bank transactions found</TableCell></TableRow>
+            ) : (
+              cashBookRows.map((t: any) => {
+                const isIn = t.direction === "inflow";
+                const amt = Number(t.amount || 0);
+                const entryObj: PrintableEntry = {
+                  id: t.id,
+                  entryType: t.isOpeningBalance ? "Opening Balance" : "Cash / Bank Transaction",
+                  reference: t.isOpeningBalance ? `OB-${String(t.id).slice(-6).toUpperCase()}` : `TX-${String(t.id).slice(0, 6).toUpperCase()}`,
+                  date: t.occurred_on?.slice(0, 10) || "",
+                  party: t.counterparty || t.category || "Transaction",
+                  description: t.note || t.category,
+                  status: t.isOpeningBalance ? "POSTED" : isIn ? "INFLOW" : "OUTFLOW",
+                  amount: amt,
+                  balanceSheetImpact: t.isOpeningBalance
+                    ? [
+                        { account: t.counterparty || "Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                        { account: "Opening Balance Equity (3000)", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                      ]
+                    : isIn
+                    ? [
+                        { account: "Cash / Bank", effect: "Debit", amount: amt, statement: "Balance Sheet" },
+                        { account: t.category || "Revenue / Equity", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                      ]
+                    : [
+                        { account: t.category || "Expense", effect: "Debit", amount: amt, statement: "Income Statement" },
+                        { account: "Cash / Bank", effect: "Credit", amount: amt, statement: "Balance Sheet" },
+                      ],
+                };
+                return (
+                  <TableRow
+                    key={t.id}
+                    className="cursor-pointer hover:bg-muted/40"
+                    onClick={() => onSelectEntry(entryObj)}
+                  >
+                    <TableCell className="text-xs">{t.occurred_on?.slice(0, 10)}</TableCell>
+                    <TableCell className="text-sm">{t.note || t.counterparty || "Transaction"}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{t.category}</TableCell>
+                    <TableCell className="text-right text-emerald-700 font-semibold">{isIn ? money(amt) : ""}</TableCell>
+                    <TableCell className="text-right text-red-600 font-semibold">{!isIn ? money(amt) : ""}</TableCell>
+                    <TableCell className="text-right no-print">
+                      <RowPrintBtn
+                        onView={() => onSelectEntry(entryObj)}
+                        onClick={() => printEntryVoucher(entryObj, company)}
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })
+            )}
+          </TableBody>
+        </Table>
+      </div>
     );
   }
 
